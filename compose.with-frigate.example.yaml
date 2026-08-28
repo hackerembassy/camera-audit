@@ -21,6 +21,11 @@ services:
       CAMERA_AUDIT_HA_USERNAME: "${CAMERA_AUDIT_HA_USERNAME}"
       CAMERA_AUDIT_HA_PASSWORD: "${CAMERA_AUDIT_HA_PASSWORD}"
       CAMERA_AUDIT_HA_JWT_SECRET: "${CAMERA_AUDIT_HA_JWT_SECRET}"
+    # Backend for the dedicated Home Assistant hostname. If the TLS proxy is
+    # on another host, bind only this host's private/VPN interface and firewall
+    # the port so only the TLS proxy host can connect.
+    ports:
+      - "${CAMERA_AUDIT_HA_BIND_ADDRESS:-127.0.0.1}:18080:8080"
 
   go2rtc-homekit: # we have a homekit camera which requires another go2rtc with host network to proxy it for main go2rtc. only needed if you have homekit
     image: ghcr.io/alexxit/go2rtc:latest
