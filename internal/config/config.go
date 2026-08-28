@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -55,29 +56,45 @@ type Telegram struct {
 	BatchWindow Duration `yaml:"batch_window"`
 }
 
+type HomeAssistantIngress struct {
+	Enabled            bool     `yaml:"enabled"`
+	Host               string   `yaml:"host"`
+	TrustedProxies     []string `yaml:"trusted_proxies"`
+	AllowedClients     []string `yaml:"allowed_clients"`
+	Username           string   `yaml:"username"`
+	Password           string   `yaml:"password"`
+	JWTSecret          string   `yaml:"jwt_secret"`
+	SessionLength      Duration `yaml:"session_length"`
+	UpstreamUserHeader string   `yaml:"upstream_user_header"`
+	UpstreamRoleHeader string   `yaml:"upstream_role_header"`
+	UpstreamUser       string   `yaml:"upstream_user"`
+	UpstreamRole       string   `yaml:"upstream_role"`
+}
+
 type Config struct {
-	Listen                       string   `yaml:"listen"`
-	FrigateURL                   string   `yaml:"frigate_url"`
-	FrigateTLSCAFile             string   `yaml:"frigate_tls_ca_file"`
-	FrigateTLSServerName         string   `yaml:"frigate_tls_server_name"`
-	FrigateTLSInsecureSkipVerify bool     `yaml:"frigate_tls_insecure_skip_verify"`
-	FrigateProxySecret           string   `yaml:"frigate_proxy_secret"`
-	Go2RTCURL                    string   `yaml:"go2rtc_url"`
-	Go2RTCUsername               string   `yaml:"go2rtc_username"`
-	Go2RTCPassword               string   `yaml:"go2rtc_password"`
-	Database                     string   `yaml:"database"`
-	Timezone                     string   `yaml:"timezone"`
-	IdentityHeader               string   `yaml:"identity_header"`
-	TrustedProxies               []string `yaml:"trusted_proxies"`
-	PollInterval                 Duration `yaml:"poll_interval"`
-	ActivityWindow               Duration `yaml:"activity_window"`
-	SnapshotLease                Duration `yaml:"snapshot_lease"`
-	PrivacyClearDelay            Duration `yaml:"privacy_clear_delay"`
-	Retention                    Duration `yaml:"retention"`
-	BirdseyeCameras              []string `yaml:"birdseye_cameras"`
-	Rules                        []Rule   `yaml:"rules"`
-	MQTT                         MQTT     `yaml:"mqtt"`
-	Telegram                     Telegram `yaml:"telegram"`
+	Listen                       string               `yaml:"listen"`
+	FrigateURL                   string               `yaml:"frigate_url"`
+	FrigateTLSCAFile             string               `yaml:"frigate_tls_ca_file"`
+	FrigateTLSServerName         string               `yaml:"frigate_tls_server_name"`
+	FrigateTLSInsecureSkipVerify bool                 `yaml:"frigate_tls_insecure_skip_verify"`
+	FrigateProxySecret           string               `yaml:"frigate_proxy_secret"`
+	Go2RTCURL                    string               `yaml:"go2rtc_url"`
+	Go2RTCUsername               string               `yaml:"go2rtc_username"`
+	Go2RTCPassword               string               `yaml:"go2rtc_password"`
+	Database                     string               `yaml:"database"`
+	Timezone                     string               `yaml:"timezone"`
+	IdentityHeader               string               `yaml:"identity_header"`
+	TrustedProxies               []string             `yaml:"trusted_proxies"`
+	PollInterval                 Duration             `yaml:"poll_interval"`
+	ActivityWindow               Duration             `yaml:"activity_window"`
+	SnapshotLease                Duration             `yaml:"snapshot_lease"`
+	PrivacyClearDelay            Duration             `yaml:"privacy_clear_delay"`
+	Retention                    Duration             `yaml:"retention"`
+	BirdseyeCameras              []string             `yaml:"birdseye_cameras"`
+	Rules                        []Rule               `yaml:"rules"`
+	MQTT                         MQTT                 `yaml:"mqtt"`
+	Telegram                     Telegram             `yaml:"telegram"`
+	HomeAssistantIngress         HomeAssistantIngress `yaml:"home_assistant_ingress"`
 }
 
 func Load(path string) (Config, error) {
@@ -101,6 +118,13 @@ func Load(path string) (Config, error) {
 			DiscoveryPrefix: "homeassistant",
 		},
 		Telegram: Telegram{BatchWindow: Duration(5 * time.Minute)},
+		HomeAssistantIngress: HomeAssistantIngress{
+			SessionLength:      Duration(24 * time.Hour),
+			UpstreamUserHeader: "X-authentik-username",
+			UpstreamRoleHeader: "X-authentik-groups",
+			UpstreamUser:       "home-assistant",
+			UpstreamRole:       "home_assistant",
+		},
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(b))
 	decoder.KnownFields(true)
@@ -177,7 +201,83 @@ func Load(path string) (Config, error) {
 			return Config{}, fmt.Errorf("telegram batch_window must be greater than zero")
 		}
 	}
+	if err := validateHomeAssistantIngress(c.HomeAssistantIngress); err != nil {
+		return Config{}, err
+	}
 	return c, nil
+}
+
+func validateHomeAssistantIngress(c HomeAssistantIngress) error {
+	if !c.Enabled {
+		return nil
+	}
+	c.Host = strings.TrimSpace(c.Host)
+	if c.Host == "" || strings.ContainsAny(c.Host, "/?#@") {
+		return fmt.Errorf("enabled home_assistant_ingress requires a plain host name or IP address")
+	}
+	if len(c.AllowedClients) == 0 {
+		return fmt.Errorf("enabled home_assistant_ingress requires allowed_clients")
+	}
+	for label, values := range map[string][]string{
+		"allowed client": c.AllowedClients,
+		"trusted proxy":  c.TrustedProxies,
+	} {
+		for _, raw := range values {
+			if _, err := netip.ParsePrefix(raw); err != nil {
+				return fmt.Errorf("home_assistant_ingress %s %q: %w", label, raw, err)
+			}
+		}
+	}
+	if strings.TrimSpace(c.Username) == "" || c.Password == "" {
+		return fmt.Errorf("enabled home_assistant_ingress requires username and password")
+	}
+	if len(c.JWTSecret) < 32 {
+		return fmt.Errorf("home_assistant_ingress jwt_secret must be at least 32 bytes")
+	}
+	if c.SessionLength.Value() <= 0 {
+		return fmt.Errorf("home_assistant_ingress session_length must be greater than zero")
+	}
+	for label, value := range map[string]string{
+		"upstream_user_header": c.UpstreamUserHeader,
+		"upstream_role_header": c.UpstreamRoleHeader,
+		"upstream_user":        c.UpstreamUser,
+		"upstream_role":        c.UpstreamRole,
+	} {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("home_assistant_ingress %s must not be empty", label)
+		}
+	}
+	if strings.EqualFold(c.UpstreamUserHeader, c.UpstreamRoleHeader) {
+		return fmt.Errorf("home_assistant_ingress upstream identity headers must be distinct")
+	}
+	for _, header := range []string{c.UpstreamUserHeader, c.UpstreamRoleHeader} {
+		if !validHeaderName(header) {
+			return fmt.Errorf("home_assistant_ingress has invalid upstream header %q", header)
+		}
+		switch http.CanonicalHeaderKey(header) {
+		case "Authorization", "Cookie", "Host", "X-Forwarded-For", "X-Proxy-Secret", "X-Real-Ip":
+			return fmt.Errorf("home_assistant_ingress cannot use reserved upstream header %q", header)
+		}
+	}
+	return nil
+}
+
+func validHeaderName(value string) bool {
+	if value == "" || value != strings.TrimSpace(value) {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func validateHTTPURL(name, raw string) error {

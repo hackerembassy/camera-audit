@@ -29,19 +29,23 @@ import (
 )
 
 type Gateway struct {
-	cfg      config.Config
-	manager  *audit.Manager
-	store    *store.Store
-	proxy    *httputil.ReverseProxy
-	metadata *http.Client
-	target   *url.URL
-	tls      *tls.Config
-	trusted  []netip.Prefix
-	log      *slog.Logger
-	auditWeb http.Handler
+	cfg       config.Config
+	manager   *audit.Manager
+	store     *store.Store
+	proxy     *httputil.ReverseProxy
+	metadata  *http.Client
+	target    *url.URL
+	tls       *tls.Config
+	trusted   []netip.Prefix
+	haTrusted []netip.Prefix
+	haAllowed []netip.Prefix
+	log       *slog.Logger
+	auditWeb  http.Handler
 
-	exportMu    sync.Mutex
-	exportCache map[string]cachedExportMetadata
+	exportMu        sync.Mutex
+	exportCache     map[string]cachedExportMetadata
+	haLoginMu       sync.Mutex
+	haLoginFailures map[string][]time.Time
 }
 
 type cachedExportMetadata struct {
@@ -86,12 +90,21 @@ func New(cfg config.Config, manager *audit.Manager, store *store.Store, log *slo
 	g := &Gateway{
 		cfg: cfg, manager: manager, store: store, proxy: p, metadata: metadataClient,
 		target: target, tls: tlsConfig, log: log,
-		auditWeb:    auditweb.New(manager, store, location, log),
-		exportCache: make(map[string]cachedExportMetadata),
+		auditWeb:        auditweb.New(manager, store, location, log),
+		exportCache:     make(map[string]cachedExportMetadata),
+		haLoginFailures: make(map[string][]time.Time),
 	}
 	for _, raw := range cfg.TrustedProxies {
 		prefix, _ := netip.ParsePrefix(raw)
 		g.trusted = append(g.trusted, prefix)
+	}
+	for _, raw := range cfg.HomeAssistantIngress.TrustedProxies {
+		prefix, _ := netip.ParsePrefix(raw)
+		g.haTrusted = append(g.haTrusted, prefix)
+	}
+	for _, raw := range cfg.HomeAssistantIngress.AllowedClients {
+		prefix, _ := netip.ParsePrefix(raw)
+		g.haAllowed = append(g.haAllowed, prefix)
 	}
 	return g, nil
 }
@@ -126,6 +139,10 @@ func frigateTransport(cfg config.Config) (*http.Transport, *tls.Config, error) {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// This credential belongs to the daemon, never to the browser or Authentik.
 	r.Header.Del("X-Proxy-Secret")
+	if g.cfg.HomeAssistantIngress.Enabled && g.isHomeAssistantHost(r.Host) {
+		g.serveHomeAssistant(w, r)
+		return
+	}
 	identity, trusted := g.identity(r)
 	if !trusted {
 		// Both identity and client-address headers share the same trust boundary.
@@ -149,11 +166,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	g.serveFrigate(w, r, identity, trusted, "", "")
+}
+
+func (g *Gateway) serveFrigate(w http.ResponseWriter, r *http.Request, identity string, trusted bool, forcedActor, forcedRemote string) {
 	now := time.Now().UTC()
-	remote := g.clientIP(r, trusted)
+	remote := forcedRemote
+	if remote == "" {
+		remote = g.clientIP(r, trusted)
+	}
 	ua := r.UserAgent()
 	actor, actorType, confidence := identity, "person", "exact"
-	if actor == "" {
+	if forcedActor != "" {
+		actor, actorType, confidence = forcedActor, "service", "service/device"
+	} else if actor == "" {
 		if strings.Contains(strings.ToLower(ua), "homeassistant") {
 			actor, actorType, confidence = "Home Assistant", "service", "service/device"
 		} else if browserActor, ok := audit.InferredBrowserActor(remote, ua); ok {

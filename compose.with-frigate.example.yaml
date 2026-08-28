@@ -18,6 +18,9 @@ services:
       CAMERA_AUDIT_FRIGATE_PROXY_SECRET: "${CAMERA_AUDIT_FRIGATE_PROXY_SECRET}"
       CAMERA_AUDIT_GO2RTC_USERNAME: "${CAMERA_AUDIT_GO2RTC_USERNAME}"
       CAMERA_AUDIT_GO2RTC_PASSWORD: "${CAMERA_AUDIT_GO2RTC_PASSWORD}"
+      CAMERA_AUDIT_HA_USERNAME: "${CAMERA_AUDIT_HA_USERNAME}"
+      CAMERA_AUDIT_HA_PASSWORD: "${CAMERA_AUDIT_HA_PASSWORD}"
+      CAMERA_AUDIT_HA_JWT_SECRET: "${CAMERA_AUDIT_HA_JWT_SECRET}"
 
   go2rtc-homekit: # we have a homekit camera which requires another go2rtc with host network to proxy it for main go2rtc. only needed if you have homekit
     image: ghcr.io/alexxit/go2rtc:latest

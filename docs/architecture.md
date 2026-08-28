@@ -224,6 +224,9 @@ to defaults.
 | `/audit/api/v1/history/dashboard` | trusted proxy plus identity | Display-ready, categorized history used by the history page. |
 | `/audit/api/v1/graph` | trusted proxy plus identity | Credential-sanitized go2rtc DOT source used by the dashboard graph. |
 | `/audit/export.csv` | trusted proxy plus identity | Up to 1,000 recent events, optionally filtered by `camera`. |
+| `/api/login` on the configured HA host | HA client CIDR plus service credentials | Issues a Frigate-compatible, short-lived gateway token. |
+| constrained HA live/status routes | HA client CIDR plus gateway token | Fixed Home Assistant identity; selected routes proxy to Frigate. |
+| HA event/review/recording collections | HA client CIDR plus gateway token | Synthetic empty lists; no Frigate request. |
 | all other routes | forwarded to Frigate | Proxied and audited when recognized. |
 
 Display-ready API data and CSV timestamps use the configured timezone. Raw
@@ -237,6 +240,9 @@ Changes should preserve these properties:
 
 - Identity headers and forwarded client addresses are trusted only from an
   explicitly configured proxy CIDR.
+- The Home Assistant hostname accepts only allowlisted clients, honors
+  `X-Forwarded-For` only from its separately trusted ingress CIDRs, validates a
+  gateway-issued token, and replaces rather than preserves upstream identity.
 - The browser cannot supply Frigate's `X-Proxy-Secret`; the gateway deletes it
   and writes its configured secret on the upstream request.
 - go2rtc and MQTT credentials are used for outbound connections only and are

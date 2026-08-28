@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadDefaultsAndEnvironment(t *testing.T) {
@@ -18,8 +19,54 @@ func TestLoadDefaultsAndEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Listen != ":8080" || c.Timezone != "UTC" || c.SnapshotLease.Value().Seconds() != 75 || c.Telegram.BatchWindow.Value().Minutes() != 5 || c.Database == "${TEST_DB}" {
+	if c.Listen != ":8080" || c.Timezone != "UTC" || c.SnapshotLease.Value().Seconds() != 75 || c.Telegram.BatchWindow.Value().Minutes() != 5 ||
+		c.HomeAssistantIngress.SessionLength.Value() != 24*time.Hour || c.HomeAssistantIngress.UpstreamRole != "home_assistant" || c.Database == "${TEST_DB}" {
 		t.Fatalf("defaults or expansion missing: %#v", c)
+	}
+}
+
+func TestLoadValidatesHomeAssistantIngress(t *testing.T) {
+	valid := `
+home_assistant_ingress:
+  enabled: true
+  host: frigate-ha.example.test
+  trusted_proxies: [127.0.0.0/8]
+  allowed_clients: [192.0.2.10/32]
+  username: homeassistant
+  password: long-password
+  jwt_secret: 0123456789abcdef0123456789abcdef
+`
+	for _, tt := range []struct {
+		name, ingress, want string
+	}{
+		{name: "valid", ingress: valid},
+		{name: "missing clients", ingress: strings.Replace(valid, "  allowed_clients: [192.0.2.10/32]\n", "", 1), want: "allowed_clients"},
+		{name: "bad client", ingress: strings.Replace(valid, "192.0.2.10/32", "bad-network", 1), want: "allowed client"},
+		{name: "short secret", ingress: strings.Replace(valid, "0123456789abcdef0123456789abcdef", "short", 1), want: "jwt_secret"},
+		{name: "invalid header", ingress: valid + "  upstream_user_header: Bad Header\n", want: "invalid upstream header"},
+		{name: "reserved header", ingress: valid + "  upstream_user_header: Authorization\n", want: "reserved"},
+		{name: "invalid duration", ingress: valid + "  session_length: 0s\n", want: "session_length"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			data := "frigate_url: https://frigate:8971\ngo2rtc_url: http://frigate:1984\ndatabase: audit.db\ntrusted_proxies: [127.0.0.0/8]\n" + tt.ingress
+			if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(p)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !cfg.HomeAssistantIngress.Enabled || cfg.HomeAssistantIngress.UpstreamUserHeader != "X-authentik-username" {
+					t.Fatalf("home assistant defaults missing: %#v", cfg.HomeAssistantIngress)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Load() error=%v, want %q", err, tt.want)
+			}
+		})
 	}
 }
 

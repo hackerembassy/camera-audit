@@ -33,6 +33,35 @@ identity_header: "X-authentik-username"
 trusted_proxies:
   - "172.18.0.0/16"
 
+# Optional machine-only ingress for the stock Home Assistant Frigate
+# integration. Give this route its own TLS hostname at the external proxy and
+# allow only Home Assistant's address. The integration's username/password
+# fields call /api/login; camera-audit returns a short-lived compatible token.
+# Live/status endpoints are proxied, history lists are returned as empty, and
+# historical media plus HTTP mutations are denied. Frigate MQTT controls still
+# bypass this gateway and are audited by Home Assistant itself.
+home_assistant_ingress:
+  enabled: false
+  host: "frigate-ha.example.org"
+  # Proxies listed here may supply X-Forwarded-For for this ingress only and
+  # must overwrite any value received from the client. They do not become
+  # trusted sources of Authentik identity headers.
+  trusted_proxies:
+    - "172.18.0.0/16"
+  allowed_clients:
+    - "192.0.2.10/32"
+  username: "${CAMERA_AUDIT_HA_USERNAME}"
+  password: "${CAMERA_AUDIT_HA_PASSWORD}"
+  # Generate at least 32 random bytes; changing it invalidates active tokens.
+  jwt_secret: "${CAMERA_AUDIT_HA_JWT_SECRET}"
+  session_length: 24h
+  # These must match Frigate's proxy.header_map. The role should be a
+  # camera-limited, read-only custom role.
+  upstream_user_header: "X-authentik-username"
+  upstream_role_header: "X-authentik-groups"
+  upstream_user: "home-assistant"
+  upstream_role: "home_assistant"
+
 # Timing values must all be greater than zero.
 poll_interval: 2s
 # Inactivity timeout for authenticated Frigate sessions and historical
