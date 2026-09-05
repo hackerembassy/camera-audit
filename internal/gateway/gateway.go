@@ -48,6 +48,14 @@ type Gateway struct {
 	haLoginFailures map[string][]time.Time
 }
 
+type accessResponseKey struct{}
+
+func observeAccessResponse(r *http.Request, status int) {
+	if fn, ok := r.Context().Value(accessResponseKey{}).(func(int)); ok {
+		fn(status)
+	}
+}
+
 type cachedExportMetadata struct {
 	camera, name string
 	found        bool
@@ -76,7 +84,12 @@ func New(cfg config.Config, manager *audit.Manager, store *store.Store, log *slo
 			r.Header.Set("X-Proxy-Secret", cfg.FrigateProxySecret)
 		}
 	}
+	p.ModifyResponse = func(response *http.Response) error {
+		observeAccessResponse(response.Request, response.StatusCode)
+		return nil
+	}
 	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		observeAccessResponse(r, http.StatusBadGateway)
 		log.Error("Frigate proxy", "error", err, "path", r.URL.Path)
 		http.Error(w, "Frigate upstream unavailable", http.StatusBadGateway)
 	}
@@ -194,23 +207,40 @@ func (g *Gateway) serveFrigate(w http.ResponseWriter, r *http.Request, identity 
 	accesses := requestAccesses(r)
 	g.enrichExportDownloads(r, accesses, now)
 	eventIDs := make([]int64, 0, len(accesses))
-	for _, access := range accesses {
-		eventID := g.manager.StartHTTP(r.Context(), access.kind, access.camera, access.details, actor, actorType, confidence, access.protocol, remote, ua, now)
-		if eventID != 0 {
-			eventIDs = append(eventIDs, eventID)
-		}
-		if access.kind == "webrtc_signal" || access.kind == "mse" || (access.kind == "birdseye_live" && access.protocol == "ws") {
-			g.manager.RecordSignal(r.Context(), access.camera, actor, actorType, "correlated", remote, ua, now)
-		}
+	var observed sync.Once
+	observe := func(status int) {
+		observed.Do(func() {
+			for _, access := range accesses {
+				success := status >= 200 && status < 300 || status == http.StatusSwitchingProtocols || status == http.StatusNotModified
+				if access.protocol == "ws" {
+					success = status == http.StatusSwitchingProtocols
+				}
+				observedAt := time.Now().UTC()
+				kind, details := access.kind, access.details
+				if !success {
+					kind += "_failed"
+					details += fmt.Sprintf(" status=%d", status)
+				}
+				eventID := g.manager.StartHTTP(context.Background(), kind, access.camera, details, actor, actorType, confidence, access.protocol, remote, ua, observedAt)
+				if eventID != 0 {
+					eventIDs = append(eventIDs, eventID)
+				}
+				if success && (access.kind == "webrtc_signal" || access.kind == "mse" || (access.kind == "birdseye_live" && access.protocol == "ws")) {
+					g.manager.RecordSignal(context.Background(), access.camera, actor, actorType, "correlated", remote, ua, time.Now().UTC())
+				}
+			}
+		})
 	}
+	r = r.WithContext(context.WithValue(r.Context(), accessResponseKey{}, observe))
+	defer func() {
+		for _, eventID := range eventIDs {
+			g.manager.EndHTTP(context.Background(), eventID, time.Now().UTC())
+		}
+	}()
 	if isFrigateControlWebSocket(r) {
 		g.serveFrigateControlWebSocket(w, r)
 	} else {
 		g.proxy.ServeHTTP(w, r)
-	}
-	endedAt := time.Now().UTC()
-	for _, eventID := range eventIDs {
-		g.manager.EndHTTP(context.Background(), eventID, endedAt)
 	}
 }
 
@@ -259,6 +289,9 @@ const (
 )
 
 func requestAccesses(r *http.Request) []httpAccess {
+	if r.Method == http.MethodHead {
+		return nil
+	}
 	if r.Method == http.MethodPost && r.URL.Path == "/api/exports/batch" {
 		return batchExportAccesses(r)
 	}

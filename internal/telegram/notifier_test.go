@@ -98,3 +98,13 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return fn(request)
 }
+
+func TestTransportErrorDoesNotExposeBotToken(t *testing.T) {
+	const secret = "12345:private-bot-token"
+	n := New(config.Telegram{BotToken: secret}, "UTC", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	n.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })
+	_, err := n.call(context.Background(), "sendMessage", map[string]any{})
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("unsafe or unhelpful transport error: %v", err)
+	}
+}

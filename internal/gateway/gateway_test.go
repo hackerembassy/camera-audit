@@ -592,3 +592,111 @@ func TestAuditCSVDownloadIsAudited(t *testing.T) {
 		t.Fatalf("audit export events=%#v", events)
 	}
 }
+
+func TestFailedAccessDoesNotActivateViewingOrNotify(t *testing.T) {
+	for _, status := range []int{0, http.StatusForbidden, http.StatusNotFound, http.StatusBadGateway, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+			defer upstream.Close()
+			if status == 0 {
+				upstream.Close()
+			}
+			s, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			cfg := config.Config{FrigateURL: upstream.URL, Timezone: "UTC", SnapshotLease: config.Duration(time.Minute), ActivityWindow: config.Duration(time.Minute)}
+			m, err := audit.New(cfg, s, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			notifications := 0
+			m.SetRecordingObserver(func(model.Event) { notifications++ })
+			g, err := New(cfg, m, s, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"/api/room/latest.jpg", "/exports/test.mp4"} {
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				g.ServeHTTP(httptest.NewRecorder(), r)
+			}
+			events, err := s.Recent(context.Background(), 10, "")
+			if err != nil || len(events) != 2 {
+				t.Fatalf("events=%v err=%v", events, err)
+			}
+			for _, e := range events {
+				if status == http.StatusOK {
+					if strings.HasSuffix(e.Kind, "_failed") || e.EndedAt != nil {
+						t.Fatalf("successful lease missing: %+v", e)
+					}
+				} else if !strings.HasSuffix(e.Kind, "_failed") || e.EndedAt == nil || !strings.Contains(e.Details, "status=") {
+					t.Fatalf("failed request treated as viewing: %+v", e)
+				}
+			}
+			want := 0
+			if status == http.StatusOK {
+				want = 1
+			}
+			if notifications != want {
+				t.Fatalf("notifications=%d want %d", notifications, want)
+			}
+		})
+	}
+}
+
+func TestSuccessfulMediaWebSocketIsTrackedUntilDisconnect(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	s, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config.Config{FrigateURL: upstream.URL, Timezone: "UTC"}
+	m, err := audit.New(cfg, s, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(cfg, m, s, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(g)
+	defer proxy.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http")+"/live/mse/api/ws?src=room", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	events, err := s.Recent(context.Background(), 10, "")
+	if err != nil || len(events) != 1 || events[0].Kind != "mse" || events[0].EndedAt != nil {
+		t.Fatalf("upgrade not tracked: %v %v", events, err)
+	}
+	conn.Close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		events, err = s.Recent(context.Background(), 10, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if events[0].EndedAt != nil {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("disconnected media session remained open")
+}

@@ -166,6 +166,7 @@ func (h *Handler) historyData(ctx context.Context) (historySnapshot, error) {
 	if err != nil {
 		return historySnapshot{}, err
 	}
+	streamEvents = includeActiveStreams(streamEvents, current.Sessions)
 	activeStreamEvents := overlayActiveStreamLastSeen(streamEvents, current.Sessions)
 	sort.SliceStable(streamEvents, func(i, j int) bool {
 		if streamEvents[i].LastSeenAt.Equal(streamEvents[j].LastSeenAt) {
@@ -173,6 +174,9 @@ func (h *Handler) historyData(ctx context.Context) (historySnapshot, error) {
 		}
 		return streamEvents[i].LastSeenAt.After(streamEvents[j].LastSeenAt)
 	})
+	if len(streamEvents) > 100 {
+		streamEvents = streamEvents[:100]
+	}
 	return historySnapshot{
 		Events:     h.dashboardEvents(events),
 		Recordings: h.dashboardEvents(recordings), StreamEvents: h.dashboardStreamEvents(streamEvents, activeStreamEvents),
@@ -210,4 +214,21 @@ func overlayActiveStreamLastSeen(events []model.Event, sessions []model.ActiveSe
 		}
 	}
 	return activeEventIDs
+}
+
+// Merge live rows before sorting and limiting: their SQLite checkpoints may
+// have fallen behind more than one page of recently disconnected consumers.
+func includeActiveStreams(events []model.Event, sessions []model.ActiveSession) []model.Event {
+	seen := make(map[int64]bool, len(events))
+	for _, e := range events {
+		seen[e.ID] = true
+	}
+	for _, s := range sessions {
+		if s.EventID == 0 || seen[s.EventID] {
+			continue
+		}
+		events = append(events, model.Event{ID: s.EventID, Kind: "stream", Camera: s.Camera, Actor: s.Actor, ActorType: s.ActorType, Confidence: s.Confidence, Protocol: s.Protocol, RemoteAddr: s.RemoteAddr, UserAgent: s.UserAgent, Suppressed: s.Suppressed, SuppressionRule: s.SuppressionRule, StartedAt: s.StartedAt, LastSeenAt: s.LastSeenAt})
+		seen[s.EventID] = true
+	}
+	return events
 }

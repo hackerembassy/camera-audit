@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -252,13 +254,29 @@ func (n *Notifier) publish(ctx context.Context, events []model.Event, messageID 
 	return resultID, nil
 }
 
-func (n *Notifier) call(ctx context.Context, method string, payload map[string]any) (int64, error) {
+func (n *Notifier) call(ctx context.Context, method string, payload map[string]any) (messageID int64, err error) {
+	// Transport and URL parsing errors include the credential-bearing endpoint.
+	// Redact at this boundary so every caller can safely log returned errors.
+	defer func() {
+		if err == nil {
+			return
+		}
+		var requestError *url.Error
+		if errors.As(err, &requestError) {
+			err = requestError.Err
+		}
+		text := err.Error()
+		if n.cfg.BotToken != "" {
+			text = strings.ReplaceAll(text, n.cfg.BotToken, "[redacted]")
+		}
+		err = fmt.Errorf("Telegram request: %s", text)
+	}()
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return 0, err
 	}
-	url := strings.TrimRight(n.baseURL, "/") + "/bot" + n.cfg.BotToken + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	endpoint := strings.TrimRight(n.baseURL, "/") + "/bot" + n.cfg.BotToken + "/" + method
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}

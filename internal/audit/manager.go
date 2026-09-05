@@ -257,7 +257,7 @@ func (m *Manager) poll(ctx context.Context) {
 				if existing.Protocol == c.Protocol && existing.RemoteAddr == hostOnly(c.RemoteAddr) && existing.UserAgent == c.UserAgent {
 					existing.Misses = 0
 					existing.LastSeenAt = now
-					if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); ok {
+					if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); now.Sub(existing.StartedAt) <= 15*time.Second && (ok || sig.confidence == "ambiguous") {
 						m.upgradeSessionIdentityLocked(ctx, existing, sig)
 					}
 					continue
@@ -326,7 +326,9 @@ func shouldUpgradeIdentity(current, candidate string) bool {
 }
 
 func (m *Manager) upgradeSessionIdentityLocked(ctx context.Context, session *model.ActiveSession, candidate signal) {
-	if !shouldUpgradeIdentity(session.Confidence, candidate.confidence) {
+	if candidate.confidence == "ambiguous" && session.Confidence == "correlated" {
+		candidate.actor, candidate.actorType, candidate.confidence, _, _ = m.classify(session.Camera, session.Protocol, session.RemoteAddr, session.UserAgent)
+	} else if !shouldUpgradeIdentity(session.Confidence, candidate.confidence) {
 		return
 	}
 	if m.store != nil {
@@ -423,45 +425,37 @@ func (m *Manager) classify(camera, protocol, remote, ua string) (string, string,
 }
 
 func (m *Manager) matchSignal(camera, remote, ua string, now time.Time) (signal, bool) {
-	// Search newest-first because repeated signaling for one camera is common.
-	// This is a correlation hint, not proof, hence the caller's confidence value.
+	// Only correlate signals with matching connection evidence. A backend
+	// request alone is never evidence that every consumer belongs to that service.
 	host := hostOnly(remote)
-	var userAgentCandidate signal
-	candidateIdentity := ""
-	ambiguousUserAgent := false
-	for i := len(m.signals) - 1; i >= 0; i-- {
-		s := m.signals[i]
+	var candidate signal
+	best := 0
+	ambiguous := false
+	for _, s := range m.signals {
 		if s.camera != camera || now.Sub(s.at) > 15*time.Second {
 			continue
 		}
-		signalHost := hostOnly(s.remote)
-		if s.actorType == "service" {
-			return s, true
+		sameHost := host != "" && hostOnly(s.remote) == host
+		sameUA := ua != "" && ua == s.userAgent
+		score := 0
+		if sameHost && (sameUA || ua == "" || s.userAgent == "") {
+			score = 2
+		} else if sameUA && s.actorType == "person" {
+			score = 1
 		}
-		sameHost := signalHost == "" || host == "" || host == signalHost
-		sameUserAgent := s.userAgent != "" && ua != "" && s.userAgent == ua
-		compatibleUserAgent := s.userAgent == "" || ua == "" || sameUserAgent
-		if sameHost && compatibleUserAgent {
-			return s, true
+		if score == 0 || score < best {
+			continue
 		}
-		// Home Assistant and reverse proxies can make signaling and media appear
-		// on different network addresses. A unique, exact browser user-agent for
-		// the same camera is still a useful correlation hint. Do not guess when
-		// two different people produced indistinguishable recent signals.
-		if sameUserAgent {
-			identity := s.actor + "\x00" + s.actorType
-			if candidateIdentity == "" {
-				candidateIdentity = identity
-				userAgentCandidate = s
-			} else if candidateIdentity != identity {
-				ambiguousUserAgent = true
-			}
+		if score > best {
+			candidate, best, ambiguous = s, score, false
+		} else if candidate.actor != s.actor || candidate.actorType != s.actorType {
+			ambiguous = true
 		}
 	}
-	if candidateIdentity != "" && !ambiguousUserAgent {
-		return userAgentCandidate, true
+	if ambiguous {
+		return signal{confidence: "ambiguous"}, false
 	}
-	return signal{}, false
+	return candidate, best > 0
 }
 
 // InferredBrowserActor distinguishes interactive browser viewers from backend
@@ -528,10 +522,10 @@ func (m *Manager) RecordSignal(ctx context.Context, camera, actor, actorType, co
 	m.signals = append(m.signals, signal{camera: camera, actor: actor, actorType: actorType,
 		confidence: confidence, remote: remote, userAgent: ua, at: now.UTC()})
 	for _, session := range m.sessions {
-		if session.Camera != camera {
+		if session.Camera != camera || (!session.StartedAt.IsZero() && now.Sub(session.StartedAt) > 15*time.Second) {
 			continue
 		}
-		if candidate, ok := m.matchSignal(camera, session.RemoteAddr, session.UserAgent, now); ok {
+		if candidate, ok := m.matchSignal(camera, session.RemoteAddr, session.UserAgent, now); ok || candidate.confidence == "ambiguous" {
 			m.upgradeSessionIdentityLocked(ctx, session, candidate)
 		}
 	}

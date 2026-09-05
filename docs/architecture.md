@@ -70,8 +70,9 @@ is no global runtime state.
 `X-Forwarded-For` address be used. Untrusted requests have all known proxy
 identity and forwarded-address headers removed before they reach Frigate.
 
-Recognized camera routes are passed to `Manager.StartHTTP` before proxying and
-to `Manager.EndHTTP` afterward. The manager handles them in one of three ways:
+Recognized camera routes are passed to `Manager.StartHTTP` when upstream response
+headers arrive and to `Manager.EndHTTP` afterward. Failed responses use closed
+`*_failed` events and do not create viewing leases, correlation hints, or notifications. The manager handles them in one of three ways:
 
 - WebSocket-like live requests stay open for the request lifetime.
 - Repeated snapshots, recording playback, and recording downloads renew an
@@ -130,8 +131,10 @@ suppressed from privacy alerts. Suppression never removes audit history.
 An exact person identity observed during MSE, WebRTC, or Birdseye signaling may
 replace the generic identity of a matching go2rtc consumer. This is explicitly
 marked `correlated`, not `exact`, because signaling and media are separate
-connections. Service signals are allowed broader matching because backend
-integrations commonly change connection details. For a person crossing a Home
+connections. Service signals require matching address and compatible user-agent evidence;
+a shared camera alone cannot identify a consumer. Competing equally strong
+identities retract a tentative correlation. Established sessions older than the
+15-second correlation window are not relabeled by new signaling. For a person crossing a Home
 Assistant or container proxy, a different address is accepted only when the
 camera and full browser user agent identify one unambiguous recent person. A
 browser with no authenticated identity is typed as an inferred person while its

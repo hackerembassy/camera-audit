@@ -123,12 +123,12 @@ func TestCurrentSessionsUseDeterministicFirstObservedOrder(t *testing.T) {
 	}
 }
 
-func TestHomeAssistantSignalMayHaveDifferentWebRTCPeerAddress(t *testing.T) {
+func TestHomeAssistantSignalDoesNotClaimUnrelatedConsumer(t *testing.T) {
 	now := time.Now()
 	m := &Manager{signals: []signal{{camera: "workshop", actor: "Home Assistant", actorType: "service", confidence: "correlated", remote: "10.0.0.2", userAgent: "HomeAssistant", at: now}}}
 	got, ok := m.matchSignal("workshop", "udp4 host 10.0.0.99:50000", "Mozilla/5.0", now.Add(time.Second))
-	if !ok || got.actor != "Home Assistant" {
-		t.Fatalf("service-side HA signal was not correlated: %#v %v", got, ok)
+	if ok {
+		t.Fatalf("unrelated consumer was claimed: %#v %v", got, ok)
 	}
 }
 
@@ -478,5 +478,24 @@ func TestBirdseyeHTTPSnapshotLeaseActivatesLayoutPrivacy(t *testing.T) {
 	privacy := m.Current().Privacy
 	if !privacy["hall"] || !privacy["workshop"] || privacy["birdseye"] {
 		t.Fatalf("unexpected Birdseye privacy: %#v", privacy)
+	}
+}
+
+func TestAmbiguousSignalRetractsCorrelatedIdentity(t *testing.T) {
+	now := time.Now()
+	m := &Manager{sessions: map[string]*model.ActiveSession{"one": {Camera: "one", Actor: "alice", ActorType: "person", Confidence: "correlated", RemoteAddr: "192.0.2.1", UserAgent: "Mozilla/5.0 Firefox/100", StartedAt: now}}}
+	m.signals = []signal{{camera: "one", actor: "alice", actorType: "person", confidence: "correlated", remote: "192.0.2.1", userAgent: "Mozilla/5.0 Firefox/100", at: now}}
+	m.RecordSignal(context.Background(), "one", "bob", "person", "correlated", "192.0.2.1", "Mozilla/5.0 Firefox/100", now)
+	if m.sessions["one"].Confidence == "correlated" {
+		t.Fatalf("ambiguous identity retained: %+v", m.sessions["one"])
+	}
+}
+
+func TestLateServiceSignalDoesNotRelabelEstablishedSession(t *testing.T) {
+	now := time.Now()
+	m := &Manager{sessions: map[string]*model.ActiveSession{"one": {Camera: "one", Actor: "unknown", Confidence: "service/device", RemoteAddr: "192.0.2.1", UserAgent: "HomeAssistant", StartedAt: now.Add(-time.Minute)}}}
+	m.RecordSignal(context.Background(), "one", "Home Assistant", "service", "correlated", "192.0.2.1", "HomeAssistant", now)
+	if m.sessions["one"].Actor != "unknown" {
+		t.Fatal("old session relabeled")
 	}
 }

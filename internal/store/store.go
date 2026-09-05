@@ -11,6 +11,8 @@ import (
 	"xkem.am/camera-audit/internal/model"
 )
 
+const timestampLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
 type Store struct{ db *sql.DB }
 
 func Open(path string) (*Store, error) {
@@ -82,7 +84,25 @@ CREATE TABLE IF NOT EXISTS activity (
 UPDATE events SET last_seen_at=COALESCE(ended_at,started_at) WHERE last_seen_at IS NULL;
 CREATE INDEX IF NOT EXISTS events_last_seen_idx ON events(last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS events_camera_last_seen_idx ON events(camera,last_seen_at DESC);`)
-	return err
+	if err != nil {
+		return err
+	}
+	// Older versions stored variable-width RFC3339Nano strings, whose lexical
+	// order differs from chronological order. Preserve all nine fractional digits.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for table, columns := range map[string][]string{"events": {"started_at", "last_seen_at", "ended_at"}, "activity": {"first_seen", "last_seen"}} {
+		for _, column := range columns {
+			q := fmt.Sprintf(`UPDATE %s SET %s=substr(%s,1,19)||'.'||substr((CASE WHEN substr(%s,20,1)='.' THEN substr(%s,21,length(%s)-21) ELSE '' END)||'000000000',1,9)||'Z' WHERE %s IS NOT NULL AND length(%s)<>30`, table, column, column, column, column, column, column, column)
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -90,7 +110,7 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) RecoverOpen(ctx context.Context, at time.Time) error {
 	// Live truth is rebuilt from go2rtc and new gateway traffic. Carrying an
 	// open interval across a process gap would claim continuity we did not see.
-	now := at.UTC().Format(time.RFC3339Nano)
+	now := at.UTC().Format(timestampLayout)
 	_, err := s.db.ExecContext(ctx, `UPDATE events SET ended_at=?,last_seen_at=COALESCE(last_seen_at,started_at),details=CASE WHEN details='' THEN 'closed after daemon restart' ELSE details END WHERE ended_at IS NULL`, now)
 	return err
 }
@@ -104,7 +124,7 @@ func (s *Store) Start(ctx context.Context, e model.Event) (int64, error) {
 (kind,actor,actor_type,confidence,camera,protocol,remote_addr,user_agent,suppressed,suppression_rule,started_at,last_seen_at,details)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, e.Kind, e.Actor, e.ActorType, e.Confidence, e.Camera,
 		e.Protocol, e.RemoteAddr, e.UserAgent, e.Suppressed, e.SuppressionRule,
-		e.StartedAt.UTC().Format(time.RFC3339Nano), lastSeen.UTC().Format(time.RFC3339Nano), e.Details)
+		e.StartedAt.UTC().Format(timestampLayout), lastSeen.UTC().Format(timestampLayout), e.Details)
 	if err != nil {
 		return 0, err
 	}
@@ -121,8 +141,8 @@ func (s *Store) EndStream(ctx context.Context, id int64, endedAt, lastSeenAt tim
 	if lastSeenAt.IsZero() {
 		lastSeenAt = endedAt
 	}
-	ended := endedAt.UTC().Format(time.RFC3339Nano)
-	seen := lastSeenAt.UTC().Format(time.RFC3339Nano)
+	ended := endedAt.UTC().Format(timestampLayout)
+	seen := lastSeenAt.UTC().Format(timestampLayout)
 	_, err := s.db.ExecContext(ctx, `UPDATE events SET ended_at=?,last_seen_at=CASE WHEN last_seen_at IS NULL OR last_seen_at<? THEN ? ELSE last_seen_at END WHERE id=? AND ended_at IS NULL`, ended, seen, seen, id)
 	return err
 }
@@ -131,7 +151,7 @@ func (s *Store) TouchEvent(ctx context.Context, id int64, at time.Time) error {
 	if id == 0 {
 		return nil
 	}
-	now := at.UTC().Format(time.RFC3339Nano)
+	now := at.UTC().Format(timestampLayout)
 	_, err := s.db.ExecContext(ctx, `UPDATE events SET last_seen_at=CASE WHEN last_seen_at IS NULL OR last_seen_at<? THEN ? ELSE last_seen_at END WHERE id=? AND ended_at IS NULL`, now, now, id)
 	return err
 }
@@ -164,7 +184,7 @@ func (s *Store) TouchEvents(ctx context.Context, seen map[int64]time.Time) error
 	}
 	defer statement.Close()
 	for id, at := range seen {
-		value := at.UTC().Format(time.RFC3339Nano)
+		value := at.UTC().Format(timestampLayout)
 		if _, err := statement.ExecContext(ctx, value, value, id); err != nil {
 			return err
 		}
@@ -173,7 +193,7 @@ func (s *Store) TouchEvents(ctx context.Context, seen map[int64]time.Time) error
 }
 
 func (s *Store) TouchActivity(ctx context.Context, a model.Activity) error {
-	now := a.LastSeen.UTC().Format(time.RFC3339Nano)
+	now := a.LastSeen.UTC().Format(timestampLayout)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO activity(actor,remote_addr,user_agent,first_seen,last_seen)
 VALUES(?,?,?,?,?) ON CONFLICT(actor,remote_addr,user_agent) DO UPDATE SET last_seen=CASE WHEN activity.last_seen<excluded.last_seen THEN excluded.last_seen ELSE activity.last_seen END`,
 		a.Actor, a.RemoteAddr, a.UserAgent, now, now)
@@ -247,11 +267,11 @@ func (s *Store) recent(ctx context.Context, limit int, camera, kindFilter string
 }
 
 func (s *Store) Prune(ctx context.Context, before time.Time) error {
-	r, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE last_seen_at < ?`, before.UTC().Format(time.RFC3339Nano))
+	r, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE ended_at IS NOT NULL AND last_seen_at < ?`, before.UTC().Format(timestampLayout))
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM activity WHERE last_seen < ?`, before.UTC().Format(time.RFC3339Nano))
+	_, err = s.db.ExecContext(ctx, `DELETE FROM activity WHERE last_seen < ?`, before.UTC().Format(timestampLayout))
 	if err != nil {
 		return fmt.Errorf("prune activity after %v events: %w", r, err)
 	}

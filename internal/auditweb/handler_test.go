@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -200,5 +201,24 @@ func TestDashboardOverlaysActiveStreamLastSeenFromMemory(t *testing.T) {
 	rows := handler.dashboardStreamEvents(events, active)
 	if len(rows) != 1 || !rows[0].Live {
 		t.Fatalf("active dashboard history row was not marked live: %#v", rows)
+	}
+}
+
+func TestActiveHistoryRowsSurviveCheckpointLag(t *testing.T) {
+	at := time.Now()
+	events := make([]model.Event, 100)
+	for i := range events {
+		events[i] = model.Event{ID: int64(i + 1), LastSeenAt: at.Add(-time.Second)}
+	}
+	sessions := []model.ActiveSession{{EventID: 101, Camera: "active", StartedAt: at.Add(-time.Hour), LastSeenAt: at}}
+	events = includeActiveStreams(events, sessions)
+	active := overlayActiveStreamLastSeen(events, sessions)
+	sort.Slice(events, func(i, j int) bool { return events[i].LastSeenAt.After(events[j].LastSeenAt) })
+	events = events[:100]
+	if events[0].ID != 101 || !active[101] {
+		t.Fatal("active row lost behind checkpoint limit")
+	}
+	if len(includeActiveStreams(events, sessions)) != 100 {
+		t.Fatal("active row duplicated")
 	}
 }

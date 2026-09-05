@@ -16,16 +16,21 @@ import (
 )
 
 type Publisher struct {
-	cfg       config.MQTT
-	client    mqtt.Client
-	log       *slog.Logger
-	mu        sync.Mutex
-	states    map[string]bool
-	available bool
+	cfg         config.MQTT
+	client      mqtt.Client
+	log         *slog.Logger
+	mu          sync.Mutex
+	states      map[string]bool
+	available   bool
+	wake        chan struct{}
+	stop        chan struct{}
+	done        chan struct{}
+	reconnect   bool
+	staleTopics map[string]bool
 }
 
 func New(cfg config.MQTT, log *slog.Logger) (*Publisher, error) {
-	p := &Publisher{cfg: cfg, log: log, states: make(map[string]bool)}
+	p := &Publisher{cfg: cfg, log: log, states: make(map[string]bool), wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), staleTopics: make(map[string]bool)}
 	if !cfg.Enabled {
 		return p, nil
 	}
@@ -34,25 +39,15 @@ func New(cfg config.MQTT, log *slog.Logger) (*Publisher, error) {
 		SetConnectRetry(true).SetConnectRetryInterval(5 * time.Second).
 		SetOrderMatters(false)
 	opts.SetWill(cfg.TopicPrefix+"/availability", "offline", 1, true)
-	opts.OnConnect = func(c mqtt.Client) {
-		p.subscribeRetainedStateCleanup(c)
-		// The callback can race with Manager.Set. Snapshot under the lock, then
-		// publish without holding it because broker I/O may block.
+	opts.OnConnect = func(_ mqtt.Client) {
 		p.mu.Lock()
-		available := p.available
-		states := make(map[string]bool, len(p.states))
-		for camera, active := range p.states {
-			states[camera] = active
-		}
+		p.reconnect = true
 		p.mu.Unlock()
-		p.publish(c, cfg.TopicPrefix+"/availability", availability(available), true)
-		for camera, active := range states {
-			p.publishDiscovery(c, camera)
-			p.publish(c, p.stateTopic(camera), state(active), true)
-		}
+		p.signal()
 	}
 	opts.OnConnectionLost = func(_ mqtt.Client, err error) { log.Warn("MQTT connection lost", "error", err) }
 	p.client = mqtt.NewClient(opts)
+	go p.run()
 	token := p.client.Connect()
 	if !token.WaitTimeout(15 * time.Second) {
 		// ConnectRetry keeps working in the background. Auditing and proxying do
@@ -61,6 +56,7 @@ func New(cfg config.MQTT, log *slog.Logger) (*Publisher, error) {
 		return p, nil
 	}
 	if token.Error() != nil {
+		p.Close()
 		return nil, token.Error()
 	}
 	return p, nil
@@ -73,11 +69,7 @@ func (p *Publisher) Set(camera string, active bool) {
 	p.mu.Lock()
 	p.states[camera] = active
 	p.mu.Unlock()
-	if !p.client.IsConnected() {
-		return
-	}
-	p.publishDiscovery(p.client, camera)
-	p.publish(p.client, p.stateTopic(camera), state(active), true)
+	p.signal()
 }
 
 func (p *Publisher) SetAvailable(available bool) {
@@ -87,13 +79,13 @@ func (p *Publisher) SetAvailable(available bool) {
 	p.mu.Lock()
 	p.available = available
 	p.mu.Unlock()
-	if p.client.IsConnected() {
-		p.publish(p.client, p.cfg.TopicPrefix+"/availability", availability(available), true)
-	}
+	p.signal()
 }
 
 func (p *Publisher) Close() {
 	if p.client != nil {
+		close(p.stop)
+		<-p.done
 		p.mu.Lock()
 		cameras := make([]string, 0, len(p.states))
 		for camera := range p.states {
@@ -114,12 +106,14 @@ func (p *Publisher) Close() {
 
 func (p *Publisher) subscribeRetainedStateCleanup(c mqtt.Client) {
 	filter := p.cfg.TopicPrefix + "/+/viewer"
-	token := c.Subscribe(filter, 1, func(client mqtt.Client, message mqtt.Message) {
-		if !p.shouldClearRetained(message.Topic(), string(message.Payload()), message.Retained()) {
+	token := c.Subscribe(filter, 1, func(_ mqtt.Client, message mqtt.Message) {
+		if !message.Retained() || strings.TrimSpace(string(message.Payload())) != state(true) {
 			return
 		}
-		p.log.Info("clear stale retained MQTT viewer state", "topic", message.Topic())
-		p.publish(client, message.Topic(), state(false), true)
+		p.mu.Lock()
+		p.staleTopics[message.Topic()] = true
+		p.mu.Unlock()
+		p.signal()
 	})
 	if !token.WaitTimeout(5 * time.Second) {
 		p.log.Warn("subscribe MQTT retained-state cleanup timed out", "topic", filter)
@@ -144,6 +138,59 @@ func (p *Publisher) shouldClearRetained(topic, payload string, retained bool) bo
 		}
 	}
 	return true
+}
+
+// State changes only enqueue work. One worker owns all normal broker writes,
+// including reconnect replay and retained cleanup, preserving publication order.
+func (p *Publisher) signal() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+func (p *Publisher) run() {
+	defer close(p.done)
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-p.wake:
+		}
+		if !p.client.IsConnected() {
+			continue
+		}
+		p.mu.Lock()
+		reconnect := p.reconnect
+		p.reconnect = false
+		p.mu.Unlock()
+		if reconnect {
+			p.subscribeRetainedStateCleanup(p.client)
+		}
+		p.mu.Lock()
+		states := make(map[string]bool, len(p.states))
+		for camera, active := range p.states {
+			states[camera] = active
+		}
+		available := p.available
+		stale := p.staleTopics
+		p.staleTopics = make(map[string]bool)
+		p.mu.Unlock()
+		for topic := range stale {
+			if p.shouldClearRetained(topic, "ON", true) {
+				p.publish(p.client, topic, "OFF", true)
+			}
+		}
+		p.publish(p.client, p.cfg.TopicPrefix+"/availability", availability(available), true)
+		for camera, active := range states {
+			select {
+			case <-p.stop:
+				return
+			default:
+			}
+			p.publishDiscovery(p.client, camera)
+			p.publish(p.client, p.stateTopic(camera), state(active), true)
+		}
+	}
 }
 
 var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)

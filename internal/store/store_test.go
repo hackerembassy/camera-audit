@@ -215,3 +215,90 @@ func TestRecentSeparatesRecordingActivity(t *testing.T) {
 		t.Fatalf("recording history=%#v", recordings)
 	}
 }
+
+func TestTimestampMigrationAndFractionalOrdering(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "audit.db")
+	s, err := Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	at := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	id, err := s.Start(ctx, model.Event{Kind: "stream", StartedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the old on-disk representation, including a nonzero fraction.
+	_, err = s.db.Exec(`UPDATE events SET started_at=?,last_seen_at=? WHERE id=?`, at.Format(time.RFC3339Nano), at.Add(100*time.Millisecond).Format(time.RFC3339Nano), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rows, err := s.Recent(ctx, 10, "")
+	if err != nil || !rows[0].LastSeenAt.Equal(at.Add(100*time.Millisecond)) {
+		t.Fatalf("migration: %v %v", rows, err)
+	}
+	if err := s.TouchEvent(ctx, id, at.Add(110*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	later, err := s.Start(ctx, model.Event{Kind: "stream", StartedAt: at.Add(120 * time.Millisecond)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err = s.Recent(ctx, 10, "")
+	if err != nil || rows[0].ID != later || !rows[1].LastSeenAt.Equal(at.Add(110*time.Millisecond)) {
+		t.Fatalf("ordering: %v %v", rows, err)
+	}
+	// Advancing from an exact second used to be rejected by lexical comparison.
+	exact, err := s.Start(ctx, model.Event{Kind: "stream", StartedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TouchEvent(ctx, exact, at.Add(200*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = s.Recent(ctx, 10, "")
+	if err != nil || rows[0].ID != exact {
+		t.Fatalf("whole-second advance: %v %v", rows, err)
+	}
+}
+
+func TestPrunePreservesOpenSessions(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	at := time.Now().Add(-48 * time.Hour)
+	open, err := s.Start(ctx, model.Event{Kind: "mse", StartedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := s.Start(ctx, model.Event{Kind: "mse", StartedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.End(ctx, closed, at.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prune(ctx, time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Recent(ctx, 10, "")
+	if err != nil || len(rows) != 1 || rows[0].ID != open {
+		t.Fatalf("pruned open session: %v %v", rows, err)
+	}
+	if err := s.End(ctx, open, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = s.Recent(ctx, 10, "")
+	if err != nil || rows[0].EndedAt == nil {
+		t.Fatalf("open session could not be finalized: %v %v", rows, err)
+	}
+}
