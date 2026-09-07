@@ -116,10 +116,13 @@ graph endpoint therefore cannot delay consumer reconciliation or privacy state.
 The overview page renders the sanitized DOT using the same vis-network parser and
 position-preserving update strategy as go2rtc's `net.html`; raw DOT remains
 available for diagnostics. The overview refreshes its memory-only payload every
-five seconds without querying history. The history page queries the three
-history categories on load, on demand, and every 30 seconds while visible. The
-HTML, CSS, and JavaScript are embedded by `internal/auditweb` so the deployed
-binary remains self-contained.
+five seconds without querying history. The history page queries independently
+paginated slices of the three history categories on load, on demand, and every
+30 seconds while visible. Opaque keyset cursors preserve `last_seen_at,id`
+ordering and hold newly inserted rows outside an in-progress older-page
+traversal. The first stream page also merges active in-memory sessions so
+checkpoint lag cannot hide a live row. The HTML, CSS, and JavaScript are
+embedded by `internal/auditweb` so the deployed binary remains self-contained.
 
 ### Identity and suppression
 
@@ -223,10 +226,10 @@ to defaults.
 | `/audit/api/v1/current` | trusted proxy plus identity | Current sessions, activity, privacy, Birdseye, and freshness. |
 | `/audit/api/v1/live` | trusted proxy plus identity | Display-ready live state; performs no history queries. |
 | `/audit/api/v1/dashboard` | trusted proxy plus identity | Compatibility endpoint combining display-ready live and history data. |
-| `/audit/api/v1/history` | trusted proxy plus identity | Recent events; accepts `limit`, `camera`, and `type=frigate\|recordings\|streams`. |
-| `/audit/api/v1/history/dashboard` | trusted proxy plus identity | Display-ready, categorized history used by the history page. |
+| `/audit/api/v1/history` | trusted proxy plus identity | Cursor-paginated events ordered by `last_seen_at,id`; accepts `limit`, `cursor`, `camera`, and `type=frigate\|recordings\|streams`. The next cursor is returned in `X-Next-Cursor` and `Link`. |
+| `/audit/api/v1/history/dashboard` | trusted proxy plus identity | Display-ready categorized pages; accepts `limit`, `camera`, and separate `<category>_cursor` values. |
 | `/audit/api/v1/graph` | trusted proxy plus identity | Credential-sanitized go2rtc DOT source used by the dashboard graph. |
-| `/audit/export.csv` | trusted proxy plus identity | Up to 1,000 recent events, optionally filtered by `camera`. |
+| `/audit/export.csv` | trusted proxy plus identity | All matching events by default; accepts `type`, `camera`, `limit`, and `cursor` for bounded exports with the same pagination headers as JSON history. |
 | `/api/login` on the configured HA host | HA client CIDR plus service credentials | Issues a Frigate-compatible, short-lived gateway token. |
 | constrained HA live/status routes | HA client CIDR plus gateway token | Fixed Home Assistant identity; selected routes proxy to Frigate. |
 | HA event/review/recording collections | HA client CIDR plus gateway token | Synthetic empty lists; no Frigate request. |

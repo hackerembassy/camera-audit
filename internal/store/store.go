@@ -3,7 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -14,6 +18,8 @@ import (
 const timestampLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 type Store struct{ db *sql.DB }
+
+var ErrInvalidPage = errors.New("invalid pagination query")
 
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
@@ -244,6 +250,10 @@ func (s *Store) recent(ctx context.Context, limit int, camera, kindFilter string
 	if err != nil {
 		return nil, err
 	}
+	return scanEvents(rows)
+}
+
+func scanEvents(rows *sql.Rows) ([]model.Event, error) {
 	defer rows.Close()
 	var out []model.Event
 	for rows.Next() {
@@ -279,3 +289,118 @@ func (s *Store) Prune(ctx context.Context, before time.Time) error {
 }
 
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
+
+type pageCursor struct {
+	SnapshotID int64   `json:"snapshot_id"`
+	LastSeen   string  `json:"last_seen"`
+	ID         int64   `json:"id"`
+	Excluded   []int64 `json:"excluded,omitempty"`
+}
+
+func encodePageCursor(cursor pageCursor) string {
+	value, _ := json.Marshal(cursor)
+	return base64.RawURLEncoding.EncodeToString(value)
+}
+
+func decodePageCursor(value string) (pageCursor, error) {
+	decoded, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil {
+		return pageCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalidPage)
+	}
+	var cursor pageCursor
+	if json.Unmarshal(decoded, &cursor) != nil || cursor.SnapshotID < 1 || cursor.ID < 1 {
+		return pageCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalidPage)
+	}
+	if _, err := time.Parse(timestampLayout, cursor.LastSeen); err != nil {
+		return pageCursor{}, fmt.Errorf("%w: invalid cursor", ErrInvalidPage)
+	}
+	return cursor, nil
+}
+
+// CursorAfter preserves a page's snapshot while moving its continuation point
+// to the last row actually displayed. excluded IDs are omitted from later pages.
+func CursorAfter(cursor string, event model.Event, excluded []int64) (string, error) {
+	state, err := decodePageCursor(cursor)
+	if err != nil {
+		return "", err
+	}
+	state.LastSeen = event.LastSeenAt.UTC().Format(timestampLayout)
+	state.ID = event.ID
+	state.Excluded = append([]int64(nil), excluded...)
+	return encodePageCursor(state), nil
+}
+
+// Page uses a keyset cursor ordered like the existing history API. The cursor
+// retains the first page's highest ID so newly inserted events do not shift an
+// in-progress traversal. The extra row determines whether another page exists.
+func (s *Store) Page(ctx context.Context, limit int, camera, category, cursor string) ([]model.Event, string, error) {
+	if limit < 1 || limit > 1000 {
+		return nil, "", fmt.Errorf("%w: limit must be between 1 and 1000", ErrInvalidPage)
+	}
+	filter := "1=1"
+	switch category {
+	case "":
+	case "streams":
+		filter = "kind='stream'"
+	case "recordings":
+		filter = "kind IN ('recording_playback','recording_export_requested','recording_export_download','recording_download')"
+	case "frigate":
+		filter = "kind<>'stream' AND kind NOT IN ('recording_playback','recording_export_requested','recording_export_download','recording_download')"
+	default:
+		return nil, "", fmt.Errorf("%w: invalid history type", ErrInvalidPage)
+	}
+	args := []any{}
+	if camera != "" {
+		filter += " AND camera=?"
+		args = append(args, camera)
+	}
+	state := pageCursor{}
+	if cursor == "" {
+		query := `SELECT COALESCE(MAX(id),0) FROM events WHERE ` + filter
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&state.SnapshotID); err != nil {
+			return nil, "", err
+		}
+	} else {
+		var err error
+		state, err = decodePageCursor(cursor)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if state.SnapshotID == 0 {
+		return []model.Event{}, "", nil
+	}
+	filter += " AND id<=?"
+	args = append(args, state.SnapshotID)
+	if len(state.Excluded) > 0 {
+		filter += " AND id NOT IN (" + strings.TrimSuffix(strings.Repeat("?,", len(state.Excluded)), ",") + ")"
+		for _, id := range state.Excluded {
+			args = append(args, id)
+		}
+	}
+	if cursor != "" {
+		filter += " AND (last_seen_at<? OR (last_seen_at=? AND id<?))"
+		args = append(args, state.LastSeen, state.LastSeen, state.ID)
+	}
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,kind,actor,actor_type,confidence,camera,protocol,remote_addr,user_agent,suppressed,suppression_rule,started_at,last_seen_at,ended_at,details FROM events WHERE `+filter+` ORDER BY last_seen_at DESC,id DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, "", err
+	}
+	events, err := scanEvents(rows)
+	if err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if len(events) > limit {
+		events = events[:limit]
+		last := events[len(events)-1]
+		state.LastSeen = last.LastSeenAt.UTC().Format(timestampLayout)
+		state.ID = last.ID
+		next = encodePageCursor(state)
+	}
+	if events == nil {
+		events = []model.Event{}
+	}
+	return events, next, nil
+}

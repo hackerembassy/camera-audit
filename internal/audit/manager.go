@@ -36,6 +36,7 @@ type liveHTTP struct {
 }
 
 type activityLease struct {
+	event      model.Event
 	eventID    int64
 	camera     string
 	suppressed bool
@@ -72,6 +73,7 @@ type Manager struct {
 	zeroSince            map[string]time.Time
 	birdseyeControlConns map[uint64]birdseyeControl
 	nextBirdseyeControl  uint64
+	nextTransientHTTP    int64
 	nextBirdseyeLayout   uint64
 	lastStreamCheckpoint time.Time
 	lastPoll             time.Time
@@ -249,7 +251,14 @@ func (m *Manager) poll(ctx context.Context) {
 		}
 	}
 	seen := make(map[string]bool)
+	var discovered []string
 	for camera, stream := range streams {
+		if camera != "birdseye" {
+			if _, known := m.privacy[camera]; !known {
+				m.privacy[camera] = false
+				discovered = append(discovered, camera)
+			}
+		}
 		for _, c := range stream.Consumers {
 			key := fmt.Sprintf("%s/%d", camera, c.ID)
 			seen[key] = true
@@ -257,6 +266,10 @@ func (m *Manager) poll(ctx context.Context) {
 				if existing.Protocol == c.Protocol && existing.RemoteAddr == hostOnly(c.RemoteAddr) && existing.UserAgent == c.UserAgent {
 					existing.Misses = 0
 					existing.LastSeenAt = now
+					if existing.EventID == 0 {
+						e := model.Event{Kind: "stream", Camera: camera, Actor: existing.Actor, ActorType: existing.ActorType, Confidence: existing.Confidence, Protocol: existing.Protocol, RemoteAddr: existing.RemoteAddr, UserAgent: existing.UserAgent, Suppressed: existing.Suppressed, SuppressionRule: existing.SuppressionRule, StartedAt: existing.StartedAt, LastSeenAt: now}
+						existing.EventID, _ = m.store.Start(ctx, e)
+					}
 					if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); now.Sub(existing.StartedAt) <= 15*time.Second && (ok || sig.confidence == "ambiguous") {
 						m.upgradeSessionIdentityLocked(ctx, existing, sig)
 					}
@@ -277,7 +290,6 @@ func (m *Manager) poll(ctx context.Context) {
 			id, err := m.store.Start(ctx, e)
 			if err != nil {
 				m.log.Error("persist stream start", "error", err)
-				continue
 			}
 			m.sessions[key] = &model.ActiveSession{Key: key, EventID: id, Camera: camera, ConnectionID: c.ID,
 				Actor: actor, ActorType: actorType, Confidence: confidence, Protocol: c.Protocol,
@@ -303,7 +315,13 @@ func (m *Manager) poll(ctx context.Context) {
 	m.checkpointStreamsLocked(ctx, now)
 	m.pruneSignalsLocked(now)
 	availabilityObserver := m.availabilityObserver
+	observer := m.observer
 	m.mu.Unlock()
+	if observer != nil {
+		for _, camera := range discovered {
+			observer(camera, false)
+		}
+	}
 	if !wasFresh && availabilityObserver != nil {
 		availabilityObserver(true)
 	}
@@ -328,7 +346,7 @@ func shouldUpgradeIdentity(current, candidate string) bool {
 func (m *Manager) upgradeSessionIdentityLocked(ctx context.Context, session *model.ActiveSession, candidate signal) {
 	if candidate.confidence == "ambiguous" && session.Confidence == "correlated" {
 		candidate.actor, candidate.actorType, candidate.confidence, _, _ = m.classify(session.Camera, session.Protocol, session.RemoteAddr, session.UserAgent)
-	} else if !shouldUpgradeIdentity(session.Confidence, candidate.confidence) {
+	} else if !shouldUpgradeIdentity(session.Confidence, candidate.confidence) && !(session.Confidence == "correlated" && candidate.confidence == "correlated" && (session.Actor != candidate.actor || session.ActorType != candidate.actorType)) {
 		return
 	}
 	if m.store != nil {
@@ -559,6 +577,10 @@ func (m *Manager) StartHTTP(ctx context.Context, kind, camera, details, actor, a
 		// interval and return zero so ServeHTTP does not close it with the request.
 		m.mu.Lock()
 		if lease, ok := m.leases[leaseKey]; ok {
+			if lease.eventID == 0 {
+				lease.event.LastSeenAt = now
+				lease.eventID, _ = m.store.Start(ctx, lease.event)
+			}
 			lease.expires = now.Add(leaseDuration)
 			m.leases[leaseKey] = lease
 			m.mu.Unlock()
@@ -571,11 +593,9 @@ func (m *Manager) StartHTTP(ctx context.Context, kind, camera, details, actor, a
 		// identical requests cannot create an unreachable duplicate event.
 		id, err := m.store.Start(ctx, e)
 		if err != nil {
-			m.mu.Unlock()
 			m.log.Error("persist HTTP camera access", "error", err)
-			return 0
 		}
-		m.leases[leaseKey] = activityLease{eventID: id, camera: camera, suppressed: suppressed, privacy: leasePrivacy, expires: now.Add(leaseDuration)}
+		m.leases[leaseKey] = activityLease{event: e, eventID: id, camera: camera, suppressed: suppressed, privacy: leasePrivacy, expires: now.Add(leaseDuration)}
 		recordingObserver := m.recordingObserver
 		m.mu.Unlock()
 		if isRecordingActivity(kind) && recordingObserver != nil {
@@ -587,7 +607,12 @@ func (m *Manager) StartHTTP(ctx context.Context, kind, camera, details, actor, a
 	id, err := m.store.Start(ctx, e)
 	if err != nil {
 		m.log.Error("persist HTTP camera access", "error", err)
-		return 0
+		if httpAccessAffectsPrivacy(kind) {
+			m.mu.Lock()
+			m.nextTransientHTTP--
+			id = m.nextTransientHTTP
+			m.mu.Unlock()
+		}
 	}
 	if isRecordingActivity(kind) {
 		m.mu.Lock()

@@ -161,6 +161,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Both identity and client-address headers share the same trust boundary.
 		// Removing them also prevents an untrusted caller spoofing Frigate roles.
 		stripProxyIdentity(r.Header, g.cfg.IdentityHeader)
+		r.Header.Del(g.cfg.HomeAssistantIngress.UpstreamUserHeader)
+		r.Header.Del(g.cfg.HomeAssistantIngress.UpstreamRoleHeader)
 	}
 	if isAuditPath(r.URL.Path) || isHealthPath(r.URL.Path) {
 		if !isHealthPath(r.URL.Path) && (!trusted || identity == "") {
@@ -268,7 +270,7 @@ func isHealthPath(requestPath string) bool {
 
 func stripProxyIdentity(h http.Header, configured string) {
 	for _, name := range []string{
-		configured, "Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name",
+		configured, "Remote-User", "Remote-Role", "Remote-Groups", "Remote-Email", "Remote-Name",
 		"X-Forwarded-User", "X-Forwarded-Groups", "X-Forwarded-Email",
 		"X-authentik-username", "X-authentik-groups", "X-authentik-email", "X-authentik-uid",
 		"X-Forwarded-For", "X-Real-IP",

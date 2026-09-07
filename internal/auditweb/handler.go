@@ -3,14 +3,16 @@ package auditweb
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"html/template"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
 	"xkem.am/camera-audit/internal/audit"
-	"xkem.am/camera-audit/internal/model"
 	"xkem.am/camera-audit/internal/store"
 )
 
@@ -40,36 +42,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, data)
 	case "/audit/api/v1/history/dashboard":
-		data, err := h.historyPageData(r.Context())
+		data, err := h.paginatedHistory(r)
 		if err != nil {
-			h.log.Error("load history page data", "error", err)
-			http.Error(w, "history data unavailable", http.StatusInternalServerError)
+			h.historyError(w, err)
 			return
 		}
 		writeJSON(w, data)
 	case "/audit/api/v1/history":
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		camera := r.URL.Query().Get("camera")
-		var events []model.Event
-		var err error
-		switch r.URL.Query().Get("type") {
-		case "":
-			events, err = h.store.Recent(r.Context(), limit, camera)
-		case "frigate":
-			events, err = h.store.RecentNonRecordingFrigate(r.Context(), limit, camera)
-		case "recordings":
-			events, err = h.store.RecentRecordings(r.Context(), limit, camera)
-		case "streams":
-			events, err = h.store.RecentStreams(r.Context(), limit, camera)
-		default:
-			http.Error(w, "invalid history type", http.StatusBadRequest)
-			return
-		}
+		limit, err := pageLimit(r, 200)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		events, next, err := h.store.Page(r.Context(), limit, r.URL.Query().Get("camera"), r.URL.Query().Get("type"), r.URL.Query().Get("cursor"))
+		if err != nil {
+			h.historyError(w, err)
+			return
+		}
+		setNextPage(w, r, next, limit)
 		writeJSON(w, events)
+
 	case "/audit/api/v1/graph":
 		w.Header().Set("Content-Type", "text/vnd.graphviz; charset=utf-8")
 		_, _ = w.Write([]byte(h.manager.Current().SanitizedGraph))
@@ -107,25 +99,50 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func (h *Handler) exportCSV(w http.ResponseWriter, r *http.Request) {
-	events, err := h.store.Recent(r.Context(), 1000, r.URL.Query().Get("camera"))
+	limit, err := pageLimit(r, 1000)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	camera, category, cursor := r.URL.Query().Get("camera"), r.URL.Query().Get("type"), r.URL.Query().Get("cursor")
+	events, next, err := h.store.Page(r.Context(), limit, camera, category, cursor)
+	if err != nil {
+		h.historyError(w, err)
+		return
+	}
+	paged := r.URL.Query().Has("limit") || r.URL.Query().Has("cursor")
+	if paged {
+		setNextPage(w, r, next, limit)
+	}
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/csv")
 	w.Header().Set("Content-Disposition", `attachment; filename="camera-audit.csv"`)
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{"id", "kind", "actor", "confidence", "camera", "protocol", "remote_addr", "suppressed", "started_at", "last_seen_at", "ended_at", "details"})
-	for _, event := range events {
-		endedAt := ""
-		if event.EndedAt != nil {
-			endedAt = h.csvTime(*event.EndedAt)
+	for {
+		for _, event := range events {
+			endedAt := ""
+			if event.EndedAt != nil {
+				endedAt = h.csvTime(*event.EndedAt)
+			}
+			_ = cw.Write([]string{strconv.FormatInt(event.ID, 10), event.Kind, event.Actor, event.Confidence, event.Camera, event.Protocol,
+				event.RemoteAddr, strconv.FormatBool(event.Suppressed), h.csvTime(event.StartedAt),
+				h.csvTime(event.LastSeenAt), endedAt, event.Details})
 		}
-		_ = cw.Write([]string{strconv.FormatInt(event.ID, 10), event.Kind, event.Actor, event.Confidence, event.Camera, event.Protocol,
-			event.RemoteAddr, strconv.FormatBool(event.Suppressed), h.csvTime(event.StartedAt),
-			h.csvTime(event.LastSeenAt), endedAt, event.Details})
+		if paged || next == "" {
+			break
+		}
+		events, next, err = h.store.Page(r.Context(), limit, camera, category, next)
+		if err != nil {
+			h.log.Error("continue CSV export", "error", err)
+			// Abort rather than present a partial download as a complete CSV.
+			panic(http.ErrAbortHandler)
+		}
 	}
 	cw.Flush()
+	if err := cw.Error(); err != nil {
+		h.log.Warn("write CSV export", "error", err)
+	}
 }
 
 func (h *Handler) csvTime(value time.Time) string {
@@ -141,4 +158,37 @@ func (h *Handler) page(w http.ResponseWriter, page *template.Template) {
 	if err := page.Execute(w, nil); err != nil {
 		h.log.Error("render audit page", "error", err)
 	}
+}
+
+func pageLimit(r *http.Request, fallback int) (int, error) {
+	if !r.URL.Query().Has("limit") {
+		return fallback, nil
+	}
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || limit < 1 || limit > 1000 {
+		return 0, fmt.Errorf("%w: limit must be between 1 and 1000", store.ErrInvalidPage)
+	}
+	return limit, nil
+}
+
+func (h *Handler) historyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrInvalidPage) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	h.log.Error("read audit history", "error", err)
+	http.Error(w, "history unavailable", http.StatusInternalServerError)
+}
+
+func setNextPage(w http.ResponseWriter, r *http.Request, next string, limit int) {
+	if next == "" {
+		return
+	}
+	target := url.URL{Path: r.URL.Path}
+	query := r.URL.Query()
+	query.Set("cursor", next)
+	query.Set("limit", strconv.Itoa(limit))
+	target.RawQuery = query.Encode()
+	w.Header().Set("Link", "<"+target.String()+">; rel=\"next\"")
+	w.Header().Set("X-Next-Cursor", next)
 }

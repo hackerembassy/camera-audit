@@ -76,9 +76,11 @@ func main() {
 		notifier.Run(notifierCtx)
 	}()
 	managerDone := make(chan struct{})
+	managerCtx, stopManager := context.WithCancel(context.Background())
+	defer stopManager()
 	go func() {
 		defer close(managerDone)
-		manager.Run(ctx)
+		manager.Run(managerCtx)
 	}()
 
 	server := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
@@ -98,8 +100,17 @@ func main() {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = server.Shutdown(shutdown)
-	<-managerDone
+	drainHTTP(shutdown, server, stopManager, managerDone)
 	stopNotifier()
 	<-notifierDone
+}
+
+// HTTP response observers may create leases until requests finish draining.
+// Keep the manager alive until then so its final checkpoint includes them.
+func drainHTTP(ctx context.Context, server *http.Server, stopManager context.CancelFunc, managerDone <-chan struct{}) {
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+	}
+	stopManager()
+	<-managerDone
 }

@@ -2,12 +2,14 @@ package auditweb
 
 import (
 	"context"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"xkem.am/camera-audit/internal/model"
 	"xkem.am/camera-audit/internal/presentation"
+	"xkem.am/camera-audit/internal/store"
 )
 
 const dashboardTimeLayout = "2006-01-02 15:04:05 -07:00"
@@ -73,8 +75,70 @@ type historySnapshot struct {
 }
 
 type historyPageSnapshot struct {
-	Timezone string `json:"timezone"`
+	Timezone string            `json:"timezone"`
+	Next     map[string]string `json:"next"`
 	historySnapshot
+}
+
+func (h *Handler) paginatedHistory(r *http.Request) (historyPageSnapshot, error) {
+	limit, err := pageLimit(r, 100)
+	if err != nil {
+		return historyPageSnapshot{}, err
+	}
+	out := historyPageSnapshot{Timezone: h.location.String(), Next: make(map[string]string)}
+	current := h.manager.Current()
+	for _, category := range []string{"frigate", "recordings", "streams"} {
+		cursor := r.URL.Query().Get(category + "_cursor")
+		events, next, err := h.store.Page(r.Context(), limit, r.URL.Query().Get("camera"), category, cursor)
+		if err != nil {
+			return out, err
+		}
+		switch category {
+		case "frigate":
+			out.Events = h.dashboardEvents(events)
+		case "recordings":
+			out.Recordings = h.dashboardEvents(events)
+		case "streams":
+			var active map[int64]bool
+			events, active, next, err = paginateStreamEvents(events, current.Sessions, limit, next, cursor == "")
+			if err != nil {
+				return out, err
+			}
+			out.StreamEvents = h.dashboardStreamEvents(events, active)
+		}
+		out.Next[category] = next
+	}
+	return out, nil
+}
+
+func paginateStreamEvents(events []model.Event, sessions []model.ActiveSession, limit int, next string, first bool) ([]model.Event, map[int64]bool, string, error) {
+	if first {
+		events = includeActiveStreams(events, sessions)
+	}
+	active := overlayActiveStreamLastSeen(events, sessions)
+	sort.SliceStable(events, func(i, j int) bool {
+		if events[i].LastSeenAt.Equal(events[j].LastSeenAt) {
+			return events[i].ID > events[j].ID
+		}
+		return events[i].LastSeenAt.After(events[j].LastSeenAt)
+	})
+	if len(events) > limit {
+		events = events[:limit]
+	}
+	if first && next != "" && len(events) > 0 {
+		var displayedActive []int64
+		for _, event := range events {
+			if active[event.ID] {
+				displayedActive = append(displayedActive, event.ID)
+			}
+		}
+		var err error
+		next, err = store.CursorAfter(next, events[len(events)-1], displayedActive)
+		if err != nil {
+			return nil, nil, "", err
+		}
+	}
+	return events, active, next, nil
 }
 
 type dashboardSnapshot struct {
