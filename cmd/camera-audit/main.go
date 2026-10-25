@@ -60,6 +60,7 @@ func main() {
 	manager.SetObserver(publisher.Set)
 	manager.SetAvailabilityObserver(publisher.SetAvailable)
 	notifier := telegram.New(cfg.Telegram, cfg.Timezone, log)
+	publisher.SetOutageObserver(notifier.NotifyMQTTOutage)
 	manager.SetRecordingObserver(notifier.Add)
 
 	handler, err := gateway.New(cfg, manager, s, log)

@@ -16,38 +16,63 @@ import (
 )
 
 type Publisher struct {
-	cfg         config.MQTT
-	client      mqtt.Client
-	log         *slog.Logger
-	mu          sync.Mutex
-	states      map[string]bool
-	available   bool
-	wake        chan struct{}
-	stop        chan struct{}
-	done        chan struct{}
-	reconnect   bool
-	staleTopics map[string]bool
+	cfg              config.MQTT
+	client           mqtt.Client
+	log              *slog.Logger
+	mu               sync.Mutex
+	states           map[string]bool
+	available        bool
+	wake             chan struct{}
+	stop             chan struct{}
+	done             chan struct{}
+	reconnect        bool
+	staleTopics      map[string]bool
+	outageAlertAfter time.Duration
+	outageActive     bool
+	outageAlerted    bool
+	outageGeneration uint64
+	outageTimer      *time.Timer
+	outageObserver   func(error, time.Duration)
 }
 
+const defaultOutageAlertAfter = time.Minute
+
 func New(cfg config.MQTT, log *slog.Logger) (*Publisher, error) {
-	p := &Publisher{cfg: cfg, log: log, states: make(map[string]bool), wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), staleTopics: make(map[string]bool)}
+	p := &Publisher{
+		cfg: cfg, log: log, states: make(map[string]bool), wake: make(chan struct{}, 1),
+		stop: make(chan struct{}), done: make(chan struct{}), staleTopics: make(map[string]bool),
+		outageAlertAfter: defaultOutageAlertAfter,
+	}
 	if !cfg.Enabled {
 		return p, nil
 	}
 	opts := mqtt.NewClientOptions().AddBroker(cfg.Broker).SetClientID(cfg.ClientID).
 		SetUsername(cfg.Username).SetPassword(cfg.Password).SetAutoReconnect(true).
 		SetConnectRetry(true).SetConnectRetryInterval(5 * time.Second).
+		SetMaxReconnectInterval(30 * time.Second).
 		SetOrderMatters(false)
 	opts.SetWill(cfg.TopicPrefix+"/availability", "offline", 1, true)
-	opts.OnConnect = func(_ mqtt.Client) {
+	opts.OnConnect = func(c mqtt.Client) {
+		if !c.IsConnectionOpen() {
+			return
+		}
+		p.finishOutage()
 		p.mu.Lock()
 		p.reconnect = true
 		p.mu.Unlock()
+		log.Info("MQTT connected")
 		p.signal()
 	}
-	opts.OnConnectionLost = func(_ mqtt.Client, err error) { log.Warn("MQTT connection lost", "error", err) }
+	opts.OnConnectionLost = func(_ mqtt.Client, err error) {
+		log.Warn("MQTT connection lost", "error", err)
+		p.startOutage(err)
+	}
 	p.client = mqtt.NewClient(opts)
 	go p.run()
+	// Treat an initial broker outage the same as a later disconnect. New returns
+	// after 15 seconds, leaving enough time for an observer to be attached before
+	// the one-minute alert threshold expires.
+	p.startOutage(nil)
 	token := p.client.Connect()
 	if !token.WaitTimeout(15 * time.Second) {
 		// ConnectRetry keeps working in the background. Auditing and proxying do
@@ -82,8 +107,59 @@ func (p *Publisher) SetAvailable(available bool) {
 	p.signal()
 }
 
+// SetOutageObserver registers a non-blocking callback for prolonged MQTT
+// outages. It is invoked at most once per outage, after a grace period.
+func (p *Publisher) SetOutageObserver(observer func(error, time.Duration)) {
+	p.mu.Lock()
+	p.outageObserver = observer
+	p.mu.Unlock()
+}
+
+func (p *Publisher) startOutage(err error) {
+	p.mu.Lock()
+	if p.outageActive {
+		p.mu.Unlock()
+		return
+	}
+	p.outageActive = true
+	p.outageAlerted = false
+	p.outageGeneration++
+	generation := p.outageGeneration
+	delay := p.outageAlertAfter
+	if delay <= 0 {
+		delay = defaultOutageAlertAfter
+	}
+	p.outageTimer = time.AfterFunc(delay, func() {
+		p.mu.Lock()
+		if !p.outageActive || p.outageAlerted || p.outageGeneration != generation {
+			p.mu.Unlock()
+			return
+		}
+		p.outageAlerted = true
+		observer := p.outageObserver
+		p.mu.Unlock()
+		if observer != nil {
+			observer(err, delay)
+		}
+	})
+	p.mu.Unlock()
+}
+
+func (p *Publisher) finishOutage() {
+	p.mu.Lock()
+	p.outageGeneration++
+	p.outageActive = false
+	p.outageAlerted = false
+	if p.outageTimer != nil {
+		p.outageTimer.Stop()
+		p.outageTimer = nil
+	}
+	p.mu.Unlock()
+}
+
 func (p *Publisher) Close() {
 	if p.client != nil {
+		p.finishOutage()
 		close(p.stop)
 		<-p.done
 		p.mu.Lock()
@@ -94,9 +170,11 @@ func (p *Publisher) Close() {
 		}
 		p.available = false
 		p.mu.Unlock()
-		if p.client.IsConnected() {
+		if p.client.IsConnectionOpen() {
 			for _, camera := range cameras {
-				p.publish(p.client, p.stateTopic(camera), state(false), true)
+				if !p.publish(p.client, p.stateTopic(camera), state(false), true) {
+					break
+				}
 			}
 		}
 		p.publish(p.client, p.cfg.TopicPrefix+"/availability", "offline", true)
@@ -150,13 +228,18 @@ func (p *Publisher) signal() {
 }
 func (p *Publisher) run() {
 	defer close(p.done)
+
+worker:
 	for {
 		select {
 		case <-p.stop:
 			return
 		case <-p.wake:
 		}
-		if !p.client.IsConnected() {
+		// IsConnected also returns true while Paho is trying to reconnect. Do not
+		// enqueue QoS 1 snapshots during an outage; OnConnect will wake us and
+		// replay the latest coalesced state once a socket is actually open.
+		if !p.client.IsConnectionOpen() {
 			continue
 		}
 		p.mu.Lock()
@@ -177,18 +260,24 @@ func (p *Publisher) run() {
 		p.mu.Unlock()
 		for topic := range stale {
 			if p.shouldClearRetained(topic, "ON", true) {
-				p.publish(p.client, topic, "OFF", true)
+				if !p.publish(p.client, topic, "OFF", true) {
+					continue worker
+				}
 			}
 		}
-		p.publish(p.client, p.cfg.TopicPrefix+"/availability", availability(available), true)
+		if !p.publish(p.client, p.cfg.TopicPrefix+"/availability", availability(available), true) {
+			continue
+		}
 		for camera, active := range states {
 			select {
 			case <-p.stop:
 				return
 			default:
 			}
-			p.publishDiscovery(p.client, camera)
-			p.publish(p.client, p.stateTopic(camera), state(active), true)
+			if !p.publishDiscovery(p.client, camera) ||
+				!p.publish(p.client, p.stateTopic(camera), state(active), true) {
+				break
+			}
 		}
 	}
 }
@@ -227,7 +316,7 @@ func (p *Publisher) stateTopic(camera string) string {
 	return p.cfg.TopicPrefix + "/" + cameraID(camera) + "/viewer"
 }
 
-func (p *Publisher) publishDiscovery(c mqtt.Client, camera string) {
+func (p *Publisher) publishDiscovery(c mqtt.Client, camera string) bool {
 	objectID := cameraID(camera)
 	id := p.cfg.ClientID + "_" + objectID + "_viewer"
 	payload, _ := json.Marshal(map[string]any{
@@ -239,18 +328,25 @@ func (p *Publisher) publishDiscovery(c mqtt.Client, camera string) {
 	// Remove discovery retained by versions that used the collision-prone plain
 	// slug. An empty retained payload is MQTT Discovery's deletion mechanism.
 	legacyTopic := fmt.Sprintf("%s/binary_sensor/%s/%s/config", p.cfg.DiscoveryPrefix, p.cfg.ClientID, slug(camera))
-	p.publish(c, legacyTopic, "", true)
+	if !p.publish(c, legacyTopic, "", true) {
+		return false
+	}
 	topic := fmt.Sprintf("%s/binary_sensor/%s/%s/config", p.cfg.DiscoveryPrefix, p.cfg.ClientID, objectID)
-	p.publish(c, topic, string(payload), true)
+	return p.publish(c, topic, string(payload), true)
 }
 
-func (p *Publisher) publish(c mqtt.Client, topic, payload string, retained bool) {
+func (p *Publisher) publish(c mqtt.Client, topic, payload string, retained bool) bool {
+	if !c.IsConnectionOpen() {
+		return false
+	}
 	t := c.Publish(topic, 1, retained, payload)
 	if !t.WaitTimeout(5 * time.Second) {
 		p.log.Warn("publish MQTT timed out", "topic", topic)
-		return
+		return false
 	}
 	if t.Error() != nil {
 		p.log.Warn("publish MQTT", "topic", topic, "error", t.Error())
+		return false
 	}
+	return true
 }

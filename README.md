@@ -19,7 +19,7 @@ Viewing leases, identity correlation, and recording notifications begin only aft
 
 Historical recording playback, export creation, and downloads are audited but do not activate privacy alerts. Recording start/end Unix values are rendered as compact, minute-level local ranges in the dashboard and Telegram; raw stored values and history JSON remain unchanged. Review thumbnails and event snapshots remain non-alerting.
 
-Optional Telegram notifications cover recording playback, export requests, export downloads, and direct recording downloads. The first action sends a formatted message immediately. Further actions during the configurable window edit and extend that message; segment refreshes only renew an existing playback lease.
+Optional Telegram notifications cover recording playback, export requests, export downloads, direct recording downloads, and prolonged MQTT outages. The first recording action sends a formatted message immediately. Further recording actions during the configurable window edit and extend that message; segment refreshes only renew an existing playback lease. An MQTT outage lasting at least one minute sends one standalone warning and re-arms only after MQTT reconnects.
 
 ## Identity limits
 
@@ -101,6 +101,8 @@ and proxying still start while the MQTT client reconnects in the background.
 ## Telegram recording summaries
 
 Create a bot with BotFather, add it to the target chat, and configure `telegram.enabled`, `bot_token`, `chat_id`, and `batch_window`. Keep the token in `CAMERA_AUDIT_TELEGRAM_BOT_TOKEN` rather than committing it. A five-minute window is the default. The first recording action sends an HTML-formatted message immediately; each later action within that window edits the same message. Entries identify playback, export requests, export downloads, and direct recording downloads, grouping identical actor, camera, detail, protocol, and action combinations. Delivery failures are logged and retried on the next update and at window close; graceful shutdown makes one final update attempt.
+
+The same Telegram configuration also monitors MQTT health. If the broker is unavailable for one continuous minute, the daemon sends one standalone warning containing the connection error and continues reconnecting in the background. Short disconnects do not alert, repeated reconnect attempts do not produce more messages, and a successful connection re-arms the warning for a future outage.
 
 ## Local development
 

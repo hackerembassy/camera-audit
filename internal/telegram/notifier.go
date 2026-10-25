@@ -30,6 +30,12 @@ type Notifier struct {
 	client   *http.Client
 	baseURL  string
 	events   chan model.Event
+	alerts   chan mqttOutage
+}
+
+type mqttOutage struct {
+	err   string
+	after time.Duration
 }
 
 func New(cfg config.Telegram, timezone string, log *slog.Logger) *Notifier {
@@ -39,8 +45,8 @@ func New(cfg config.Telegram, timezone string, log *slog.Logger) *Notifier {
 	}
 	return &Notifier{
 		cfg: cfg, location: location, log: log,
-		client:  &http.Client{Timeout: 10 * time.Second},
-		baseURL: "https://api.telegram.org", events: make(chan model.Event, 1024),
+		client: &http.Client{Timeout: 10 * time.Second}, baseURL: "https://api.telegram.org",
+		events: make(chan model.Event, 1024), alerts: make(chan mqttOutage, 16),
 	}
 }
 
@@ -54,6 +60,24 @@ func (n *Notifier) Add(event model.Event) {
 	case n.events <- event:
 	default:
 		n.log.Warn("Telegram recording notification queue full; dropping event")
+	}
+}
+
+// NotifyMQTTOutage queues one standalone infrastructure warning. Outage
+// deduplication is owned by the MQTT publisher so this method remains a simple,
+// non-blocking delivery boundary.
+func (n *Notifier) NotifyMQTTOutage(err error, after time.Duration) {
+	if !n.cfg.Enabled {
+		return
+	}
+	alert := mqttOutage{after: after}
+	if err != nil {
+		alert.err = err.Error()
+	}
+	select {
+	case n.alerts <- alert:
+	default:
+		n.log.Warn("Telegram infrastructure notification queue full; dropping MQTT outage alert")
 	}
 }
 
@@ -78,6 +102,10 @@ func (n *Notifier) Run(ctx context.Context) {
 	}
 	for {
 		select {
+		case alert := <-n.alerts:
+			if err := n.publishMQTTOutage(ctx, alert); err != nil {
+				n.log.Warn("publish Telegram MQTT outage", "error", err)
+			}
 		case event := <-n.events:
 			session = append(session, event)
 			dirty = true
@@ -117,6 +145,25 @@ func (n *Notifier) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (n *Notifier) mqttOutageMessage(alert mqttOutage) string {
+	duration := alert.after.Round(time.Second).String()
+	if alert.after <= 0 {
+		duration = "the alert threshold"
+	}
+	message := "⚠️ <b>MQTT unavailable</b>\nCamera audit has been unable to reach MQTT for " + html.EscapeString(duration) + ". Automatic reconnection is still running."
+	if details := clean(alert.err); details != "" {
+		message += "\n<code>" + html.EscapeString(details) + "</code>"
+	}
+	return message
+}
+
+func (n *Notifier) publishMQTTOutage(ctx context.Context, alert mqttOutage) error {
+	_, err := n.call(ctx, "sendMessage", map[string]any{
+		"chat_id": n.cfg.ChatID, "text": n.mqttOutageMessage(alert), "parse_mode": "HTML",
+	})
+	return err
 }
 
 type summaryKey struct {

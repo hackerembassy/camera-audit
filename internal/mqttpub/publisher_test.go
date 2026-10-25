@@ -1,11 +1,13 @@
 package mqttpub
 
 import (
+	"errors"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,10 +90,123 @@ type blockingBroker struct {
 	once    sync.Once
 }
 
-func (*blockingBroker) IsConnected() bool { return true }
+func (*blockingBroker) IsConnected() bool      { return true }
+func (*blockingBroker) IsConnectionOpen() bool { return true }
 func (*blockingBroker) Subscribe(string, byte, mqtt.MessageHandler) mqtt.Token {
 	return completedToken{}
 }
+
+type reconnectingBroker struct {
+	mqtt.Client
+	checked   chan struct{}
+	published chan string
+	once      sync.Once
+	open      atomic.Bool
+}
+
+// Paho's IsConnected reports true while auto-reconnect is in progress. The
+// stricter IsConnectionOpen is false until the broker connection is usable.
+func (*reconnectingBroker) IsConnected() bool { return true }
+func (b *reconnectingBroker) IsConnectionOpen() bool {
+	b.once.Do(func() { close(b.checked) })
+	return b.open.Load()
+}
+func (b *reconnectingBroker) Publish(topic string, _ byte, _ bool, _ interface{}) mqtt.Token {
+	b.published <- topic
+	return completedToken{}
+}
+func (*reconnectingBroker) Subscribe(string, byte, mqtt.MessageHandler) mqtt.Token {
+	return completedToken{}
+}
+
+func TestReconnectDoesNotQueueSnapshotsWhileBrokerIsOffline(t *testing.T) {
+	b := &reconnectingBroker{checked: make(chan struct{}), published: make(chan string, 1)}
+	p := &Publisher{
+		cfg:         config.MQTT{Enabled: true, TopicPrefix: "audit"},
+		client:      b,
+		log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		states:      map[string]bool{"room": true},
+		wake:        make(chan struct{}, 1),
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
+		staleTopics: make(map[string]bool),
+		reconnect:   true,
+	}
+	go p.run()
+	defer func() {
+		close(p.stop)
+		<-p.done
+	}()
+	p.signal()
+	select {
+	case <-b.checked:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not inspect connection state")
+	}
+	select {
+	case topic := <-b.published:
+		t.Fatalf("queued publication while broker was offline: %s", topic)
+	default:
+	}
+
+	// Simulate Paho's OnConnect wake-up after the broker finishes rebooting.
+	b.open.Store(true)
+	p.signal()
+	wantStateTopic := p.stateTopic("room")
+	for i := 0; i < 4; i++ {
+		select {
+		case topic := <-b.published:
+			if topic == wantStateTopic {
+				return
+			}
+		case <-time.After(time.Second):
+			t.Fatal("latest state was not replayed after reconnect")
+		}
+	}
+	t.Fatalf("state topic %q was not replayed after reconnect", wantStateTopic)
+}
+
+func TestOutageObserverAlertsOnceAndRearmsAfterReconnect(t *testing.T) {
+	p := &Publisher{outageAlertAfter: 10 * time.Millisecond}
+	alerts := make(chan error, 2)
+	p.SetOutageObserver(func(err error, after time.Duration) {
+		if after != 10*time.Millisecond {
+			t.Errorf("alert delay=%s, want 10ms", after)
+		}
+		alerts <- err
+	})
+	defer p.finishOutage()
+
+	firstErr := errors.New("broker rebooting")
+	p.startOutage(firstErr)
+	p.startOutage(errors.New("duplicate callback"))
+	select {
+	case got := <-alerts:
+		if !errors.Is(got, firstErr) {
+			t.Fatalf("first alert error=%v, want %v", got, firstErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("outage alert was not delivered")
+	}
+	select {
+	case got := <-alerts:
+		t.Fatalf("duplicate alert during one outage: %v", got)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	p.finishOutage()
+	secondErr := errors.New("second outage")
+	p.startOutage(secondErr)
+	select {
+	case got := <-alerts:
+		if !errors.Is(got, secondErr) {
+			t.Fatalf("second alert error=%v, want %v", got, secondErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("alert did not re-arm after reconnect")
+	}
+}
+
 func (b *blockingBroker) Publish(topic string, _ byte, _ bool, payload interface{}) mqtt.Token {
 	if strings.HasSuffix(topic, "/viewer") {
 		b.once.Do(func() { close(b.entered); <-b.release })

@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -88,6 +89,39 @@ func TestRunSendsImmediatelyThenEditsMessage(t *testing.T) {
 		}
 	case <-time.After(250 * time.Millisecond):
 		t.Fatal("Telegram message was not edited immediately")
+	}
+	cancel()
+	<-done
+}
+
+func TestRunSendsStandaloneMQTTOutageAlert(t *testing.T) {
+	received := make(chan map[string]any, 1)
+	n := New(config.Telegram{Enabled: true, BotToken: "token", ChatID: "chat", BatchWindow: config.Duration(time.Minute)}, "UTC", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	n.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		received <- body
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":43}}`)), Header: make(http.Header)}, nil
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { n.Run(ctx); close(done) }()
+	n.NotifyMQTTOutage(errors.New("EOF <broker>"), time.Minute)
+	select {
+	case body := <-received:
+		text, _ := body["text"].(string)
+		for _, want := range []string{"⚠️ <b>MQTT unavailable</b>", "unable to reach MQTT for 1m0s", "Automatic reconnection is still running", "EOF &lt;broker&gt;"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("MQTT alert %q does not contain %q", text, want)
+			}
+		}
+		if body["chat_id"] != "chat" || body["parse_mode"] != "HTML" {
+			t.Fatalf("MQTT alert request=%#v", body)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("MQTT outage alert was not sent immediately")
 	}
 	cancel()
 	<-done
