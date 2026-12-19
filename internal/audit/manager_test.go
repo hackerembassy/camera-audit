@@ -201,6 +201,87 @@ func TestClassifierFirstMatch(t *testing.T) {
 	}
 }
 
+func TestFFmpegPipeConsumerRequiresMatchingLocalProducer(t *testing.T) {
+	const source = "ffmpeg:downstairs#audio=aac#audio=opus"
+	consumer := model.Consumer{ID: 117, FormatName: "nut", Protocol: "pipe", Source: source}
+	producer := model.Consumer{ID: 120, FormatName: "nut", Protocol: "pipe", Source: source}
+	for _, tt := range []struct {
+		name     string
+		camera   string
+		consumer model.Consumer
+		producer model.Consumer
+		want     bool
+	}{
+		{"matching producer", "downstairs", consumer, producer, true},
+		{"no producer", "downstairs", consumer, model.Consumer{}, false},
+		{"wrong camera", "fridge", consumer, producer, false},
+		{"different source", "downstairs", consumer, model.Consumer{FormatName: "nut", Protocol: "pipe", Source: "ffmpeg:downstairs#audio=other"}, false},
+		{"different format", "downstairs", model.Consumer{FormatName: "other", Protocol: "pipe", Source: source}, producer, false},
+		{"remote client", "downstairs", model.Consumer{FormatName: "nut", Protocol: "pipe", Source: source, RemoteAddr: "192.0.2.1:1234"}, producer, false},
+		{"client user agent", "downstairs", model.Consumer{FormatName: "nut", Protocol: "pipe", Source: source, UserAgent: "viewer"}, producer, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			streams := map[string]model.Stream{"output": {Producers: []model.Consumer{tt.producer}}}
+			if got := isFFmpegPipeConsumer(tt.camera, tt.consumer, streams); got != tt.want {
+				t.Fatalf("isFFmpegPipeConsumer()=%v want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPollClassifiesPipeAndPreservesUnknownViewerPrivacy(t *testing.T) {
+	var hasProducer atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		producer := ""
+		if hasProducer.Load() {
+			producer = `{"id":120,"format_name":"nut","protocol":"pipe","source":"ffmpeg:downstairs#audio=aac#audio=opus"}`
+		}
+		_, _ = io.WriteString(w, `{"downstairs":{"producers":[`+producer+`],"consumers":[{"id":117,"format_name":"nut","protocol":"pipe","source":"ffmpeg:downstairs#audio=aac#audio=opus"}]},"fridge":{"consumers":[{"id":126,"format_name":"nut","protocol":"pipe","source":"unknown"}]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL, PrivacyClearDelay: config.Duration(time.Second)}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m.poll(ctx)
+	m.tick(time.Now())
+	if !m.Current().Privacy["downstairs"] {
+		t.Fatal("unmatched pipe must remain an unsuppressed viewer")
+	}
+	hasProducer.Store(true)
+	m.poll(ctx)
+	m.tick(time.Now())
+	m.tick(time.Now().Add(2 * time.Second))
+	current := m.Current()
+	for _, session := range current.Sessions {
+		if session.Camera == "downstairs" && (!session.Suppressed || session.Actor != "go2rtc FFmpeg" || session.SuppressionRule != "go2rtc-ffmpeg-pipe") {
+			t.Fatalf("FFmpeg pipe classification: %#v", session)
+		}
+		if session.Camera == "fridge" && session.Suppressed {
+			t.Fatalf("unknown pipe suppressed: %#v", session)
+		}
+	}
+	if current.Privacy["downstairs"] || !current.Privacy["fridge"] {
+		t.Fatalf("unexpected privacy after producer appears: %v", current.Privacy)
+	}
+	hasProducer.Store(false)
+	m.poll(ctx)
+	m.tick(time.Now().Add(3 * time.Second))
+	if !m.Current().Privacy["downstairs"] {
+		t.Fatal("pipe must become unsuppressed when its matching producer disappears")
+	}
+	events, err := s.RecentStreams(ctx, 10, "downstairs")
+	if err != nil || len(events) != 3 {
+		t.Fatalf("classification transitions were not retained in history: %#v, %v", events, err)
+	}
+}
+
 func TestRecordingPlaybackIsLeasedWithoutPrivacyAlert(t *testing.T) {
 	s, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
 	if err != nil {

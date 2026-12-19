@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,7 +55,50 @@ func (c *Client) Streams(ctx context.Context) (map[string]model.Stream, error) {
 	return out, nil
 }
 
-var credentialURL = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/@\s"]+@`)
+// go2rtc's DOT connection titles may contain complete source URLs, FFmpeg
+// arguments and arbitrary credentials. Only copy the known graph structure;
+// never attempt to guess which pieces of a source URL are secrets.
+var (
+	dotNode      = regexp.MustCompile(`^([0-9]+) \[group=(producer|consumer|node), label=("(?:\\.|[^"\\])*"), title=("(?:\\.|[^"\\])*")\];$`)
+	dotHost      = regexp.MustCompile(`^("(?:\\.|[^"\\])*") \[group=host\];$`)
+	dotEdge      = regexp.MustCompile(`^([0-9]+|"(?:\\.|[^"\\])*") -> ([0-9]+|"(?:\\.|[^"\\])*") \[label=("(?:\\.|[^"\\])*")\];$`)
+	dotSafeLabel = regexp.MustCompile(`^[a-zA-Z0-9_.:+% -]*$`)
+)
+
+func safeDOTLabel(raw string) bool {
+	s, err := strconv.Unquote(raw)
+	return err == nil && dotSafeLabel.MatchString(s)
+}
+
+func sanitizeDOT(dot string) (string, error) {
+	if strings.TrimSpace(dot) == "digraph {}" {
+		return "digraph {}\n", nil
+	}
+	lines := strings.Split(strings.TrimSpace(dot), "\n")
+	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "digraph {" || strings.TrimSpace(lines[len(lines)-1]) != "}" {
+		return "", fmt.Errorf("unrecognized go2rtc DOT graph")
+	}
+	var out strings.Builder
+	out.WriteString("digraph {\n")
+	for _, raw := range lines[1 : len(lines)-1] {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if match := dotNode.FindStringSubmatch(line); match != nil && safeDOTLabel(match[3]) {
+			fmt.Fprintf(&out, "%s [group=%s, label=%s];\n", match[1], match[2], match[3])
+		} else if match := dotHost.FindStringSubmatch(line); match != nil && safeDOTLabel(match[1]) {
+			out.WriteString(line + "\n")
+		} else if match := dotEdge.FindStringSubmatch(line); match != nil && safeDOTLabel(match[3]) &&
+			(!strings.HasPrefix(match[1], `"`) || safeDOTLabel(match[1])) && (!strings.HasPrefix(match[2], `"`) || safeDOTLabel(match[2])) {
+			out.WriteString(line + "\n")
+		} else {
+			return "", fmt.Errorf("unrecognized go2rtc DOT statement")
+		}
+	}
+	out.WriteString("}\n")
+	return out.String(), nil
+}
 
 func (c *Client) SanitizedDOT(ctx context.Context) (string, error) {
 	req, err := c.newRequest(ctx, c.dotURL)
@@ -69,11 +113,14 @@ func (c *Client) SanitizedDOT(ctx context.Context) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("go2rtc DOT returned %s", resp.Status)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	if err != nil {
 		return "", err
 	}
-	return credentialURL.ReplaceAllString(string(b), `${1}***@`), nil
+	if len(b) > 4<<20 {
+		return "", fmt.Errorf("go2rtc DOT exceeds size limit")
+	}
+	return sanitizeDOT(string(b))
 }
 
 func (c *Client) getJSON(ctx context.Context, url string, dst any) error {

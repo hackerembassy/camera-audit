@@ -4,15 +4,46 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
-func TestCredentialRedaction(t *testing.T) {
-	in := `digraph { a [label="rtsp://user:secret@camera.local/live"] }`
-	got := credentialURL.ReplaceAllString(in, `${1}***@`)
-	want := `digraph { a [label="rtsp://***@camera.local/live"] }`
-	if got != want {
-		t.Fatalf("got %q", got)
+func TestSanitizedDOTRemovesConnectionTitles(t *testing.T) {
+	graph := `digraph {
+"192.0.2.1" [group=host];
+1 [group=producer, label="rtsp", title="format_name=rtsp\nurl=rtsp://user:secret@camera/user=admin_password=path-secret?token=query-secret\nsource=ffmpeg:rtsp://user:other-secret@cam/path\nuser_agent=agent-secret"];
+"192.0.2.1" -> 1 [label="1.69 GB"];
+1 -> 2 [label="123 B"];
+2 [group=node, label="h264", title="codec_name=h264\nwidth=1920"];
+3 [group=consumer, label="", title="source=ffmpeg:camera#password=empty-format-secret"];
+}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(graph)) }))
+	defer server.Close()
+	got, err := New(server.URL, "", "").SanitizedDOT(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"secret", "user=admin", "rtsp://", "title="} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("sanitized graph retained %q: %s", secret, got)
+		}
+	}
+	for _, expected := range []string{`1 [group=producer, label="rtsp"]`, `"192.0.2.1" -> 1`, `2 [group=node, label="h264"]`} {
+		if !strings.Contains(got, expected) {
+			t.Fatalf("sanitized graph lost topology %q: %s", expected, got)
+		}
+	}
+}
+
+func TestSanitizedDOTRejectsUnknownStatements(t *testing.T) {
+	for _, graph := range []string{
+		"digraph {\n1 [group=producer, label=\"rtsp\", title=\"incomplete-secret];\n}",
+		"digraph {\nsecret_attribute=\"secret\";\n}",
+		"digraph {\n1 [group=producer, label=\"rtsp://user:secret@host\", title=\"value\"];\n}",
+	} {
+		if got, err := sanitizeDOT(graph); err == nil || got != "" {
+			t.Fatalf("unknown graph was accepted: %q, %v", got, err)
+		}
 	}
 }
 

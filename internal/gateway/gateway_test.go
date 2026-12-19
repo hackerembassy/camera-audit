@@ -32,6 +32,8 @@ func TestCameraAccess(t *testing.T) {
 		{"", "http://x/live/mse/api/ws?src=electronics", "mse", "electronics", "ws", ""},
 		{"", "http://x/live/mse/api/ws?src=birdseye", "birdseye_live", "birdseye", "ws", ""},
 		{"", "http://x/api/go2rtc/webrtc?src=birdseye", "webrtc_signal", "birdseye", "webrtc", ""},
+		{"", "http://x/live/webrtc/api/ws?src=workshop", "webrtc_signal", "workshop", "ws", ""},
+		{"", "http://x/live/webrtc/api/ws?src=birdseye", "webrtc_signal", "birdseye", "ws", ""},
 		{"", "http://x/api/workshop/latest.jpg?h=100", "snapshot_live", "workshop", "http", ""},
 		{"", "http://x/api/birdseye/latest.jpg?h=100", "birdseye_live", "birdseye", "http", ""},
 		{"", "http://x/vod/workshop/start/100/end/200/index.m3u8", "recording_playback", "workshop", "hls", "start=100 end=200"},
@@ -699,4 +701,64 @@ func TestSuccessfulMediaWebSocketIsTrackedUntilDisconnect(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("disconnected media session remained open")
+}
+
+func TestWebRTCWebSocketSignalCorrelatesConsumer(t *testing.T) {
+	const browser = "Mozilla/5.0 AppleWebKit/605.1.15 Safari/605.1.15"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}).Upgrade(w, r, nil)
+		if err == nil {
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+		}
+	}))
+	defer upstream.Close()
+	inventory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/streams" {
+			_, _ = io.WriteString(w, `{"workshop":{"consumers":[{"id":42,"protocol":"webrtc","remote_addr":"192.0.2.10:1234","user_agent":"`+browser+`"}]}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer inventory.Close()
+	s, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config.Config{FrigateURL: upstream.URL, Go2RTCURL: inventory.URL, Timezone: "UTC", IdentityHeader: "X-Username", TrustedProxies: []string{"127.0.0.0/8"}, PollInterval: config.Duration(10 * time.Millisecond), Retention: config.Duration(time.Hour)}
+	m, err := audit.New(cfg, s, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(cfg, m, s, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(g)
+	defer proxy.Close()
+	headers := http.Header{"X-Username": []string{"alice"}, "User-Agent": []string{browser}}
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http")+"/live/webrtc/api/ws?src=workshop", headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); m.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		current := m.Current()
+		if len(current.Sessions) == 1 && current.Sessions[0].Actor == "alice" && current.Sessions[0].Confidence == "correlated" {
+			events, err := s.RecentFrigate(ctx, 10, "workshop")
+			if err != nil || len(events) != 1 || events[0].Kind != "webrtc_signal" || events[0].Protocol != "ws" || events[0].EndedAt == nil {
+				t.Fatalf("WebRTC signaling event=%#v err=%v", events, err)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("WebRTC signal did not correlate consumer: %#v", m.Current().Sessions)
 }

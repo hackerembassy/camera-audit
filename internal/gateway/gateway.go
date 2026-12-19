@@ -335,6 +335,9 @@ func cameraAccess(r *http.Request) (kind, camera, protocol, details string) {
 	if p == "/api/go2rtc/webrtc" {
 		return "webrtc_signal", r.URL.Query().Get("src"), "webrtc", ""
 	}
+	if p == "/live/webrtc/api/ws" {
+		return "webrtc_signal", r.URL.Query().Get("src"), "ws", ""
+	}
 	if strings.HasPrefix(p, "/api/") && strings.HasSuffix(p, "/latest.jpg") {
 		camera = strings.TrimSuffix(strings.TrimPrefix(p, "/api/"), "/latest.jpg")
 		if camera != "" && !strings.Contains(camera, "/") {

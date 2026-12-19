@@ -260,17 +260,22 @@ func (m *Manager) poll(ctx context.Context) {
 			}
 		}
 		for _, c := range stream.Consumers {
+			actor, actorType, confidence, suppressed, rule := m.classify(camera, c.Protocol, c.RemoteAddr, c.UserAgent)
+			if rule == "" && isFFmpegPipeConsumer(camera, c, streams) {
+				actor, actorType, confidence, suppressed, rule = "go2rtc FFmpeg", "service", "service/device", true, "go2rtc-ffmpeg-pipe"
+			}
 			key := fmt.Sprintf("%s/%d", camera, c.ID)
 			seen[key] = true
 			if existing := m.sessions[key]; existing != nil {
-				if existing.Protocol == c.Protocol && existing.RemoteAddr == hostOnly(c.RemoteAddr) && existing.UserAgent == c.UserAgent {
+				if existing.Protocol == c.Protocol && existing.RemoteAddr == hostOnly(c.RemoteAddr) && existing.UserAgent == c.UserAgent &&
+					(existing.SuppressionRule == "go2rtc-ffmpeg-pipe") == (rule == "go2rtc-ffmpeg-pipe") {
 					existing.Misses = 0
 					existing.LastSeenAt = now
 					if existing.EventID == 0 {
 						e := model.Event{Kind: "stream", Camera: camera, Actor: existing.Actor, ActorType: existing.ActorType, Confidence: existing.Confidence, Protocol: existing.Protocol, RemoteAddr: existing.RemoteAddr, UserAgent: existing.UserAgent, Suppressed: existing.Suppressed, SuppressionRule: existing.SuppressionRule, StartedAt: existing.StartedAt, LastSeenAt: now}
 						existing.EventID, _ = m.store.Start(ctx, e)
 					}
-					if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); now.Sub(existing.StartedAt) <= 15*time.Second && (ok || sig.confidence == "ambiguous") {
+					if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); rule != "go2rtc-ffmpeg-pipe" && now.Sub(existing.StartedAt) <= 15*time.Second && (ok || sig.confidence == "ambiguous") {
 						m.upgradeSessionIdentityLocked(ctx, existing, sig)
 					}
 					continue
@@ -280,8 +285,7 @@ func (m *Manager) poll(ctx context.Context) {
 				}
 				delete(m.sessions, key)
 			}
-			actor, actorType, confidence, suppressed, rule := m.classify(camera, c.Protocol, c.RemoteAddr, c.UserAgent)
-			if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); ok {
+			if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); rule != "go2rtc-ffmpeg-pipe" && ok {
 				actor, actorType, confidence = sig.actor, sig.actorType, sig.confidence
 			}
 			e := model.Event{Kind: "stream", Actor: actor, ActorType: actorType, Confidence: confidence,
@@ -325,6 +329,27 @@ func (m *Manager) poll(ctx context.Context) {
 	if !wasFresh && availabilityObserver != nil {
 		availabilityObserver(true)
 	}
+}
+
+// go2rtc 1.11 connects a named stream to its local FFmpeg process using a
+// NUT pipe. Require the matching producer as well as the exact input stream;
+// an arbitrary pipe or a source claiming another camera remains a viewer.
+func isFFmpegPipeConsumer(camera string, c model.Consumer, streams map[string]model.Stream) bool {
+	if c.Protocol != "pipe" || c.FormatName != "nut" || c.RemoteAddr != "" || c.UserAgent != "" {
+		return false
+	}
+	prefix := "ffmpeg:" + camera
+	if c.Source != prefix && !strings.HasPrefix(c.Source, prefix+"#") {
+		return false
+	}
+	for _, stream := range streams {
+		for _, producer := range stream.Producers {
+			if producer.Protocol == "pipe" && producer.FormatName == "nut" && producer.Source == c.Source {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func shouldUpgradeIdentity(current, candidate string) bool {

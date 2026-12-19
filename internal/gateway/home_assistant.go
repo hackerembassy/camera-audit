@@ -291,7 +291,7 @@ func isAllowedHomeAssistantRoute(r *http.Request) bool {
 		return r.Method == http.MethodGet
 	case "/api/go2rtc/webrtc":
 		return r.Method == http.MethodPost && singleQueryToken(r, "src")
-	case "/live/mse/api/ws", "/api/go2rtc/api/ws":
+	case "/live/mse/api/ws", "/live/webrtc/api/ws", "/api/go2rtc/api/ws":
 		return r.Method == http.MethodGet && singleQueryToken(r, "src")
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")

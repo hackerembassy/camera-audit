@@ -82,7 +82,9 @@ Frigate's `/live/jsmpeg/birdseye` or go2rtc request identifies the viewer and th
 
 ## Exclusions
 
-Rules are evaluated in order and can match stream glob, remote CIDR, protocol, and user-agent regular expression. An excluded connection is still written to history with the matching rule, but it does not activate MQTT privacy state. Producers such as camera and doorbell sources are never counted because only go2rtc `consumers` are audited.
+Rules are evaluated in order and can match stream glob, remote CIDR, protocol, and user-agent regular expression. An excluded connection is still written to history with the matching rule, but it does not activate MQTT privacy state. Producers such as camera and doorbell sources are never counted because only go2rtc `consumers` are audited. When no rule matches, a go2rtc NUT pipe consumer is classified as the internal FFmpeg service only if its named-stream source has a matching pipe producer in the same inventory. Other pipe consumers remain unsuppressed. Classification changes create a new history interval; existing historical entries are not rewritten.
+
+The graph keeps the connection topology and labels but removes all node tooltips, because go2rtc includes source URLs and other potentially secret values in them. Unexpected DOT formats are rejected rather than exposed.
 
 Home Assistant is not excluded by default: viewing through HA should warn the room even though the individual HA user cannot be identified.
 
