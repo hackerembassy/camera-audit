@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +62,69 @@ func TestUnknownRoute(t *testing.T) {
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("unknown audit route status=%d, want %d", recorder.Code, http.StatusNotFound)
 	}
+}
+
+func TestUnavailableGraphReturns503(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	manager, err := audit.New(config.Config{}, nil, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	New(manager, nil, time.UTC, log).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/audit/api/v1/graph", nil))
+	if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unavailable graph response: status=%d headers=%v", recorder.Code, recorder.Header())
+	}
+}
+
+func TestGraphEndpointFailsClosedAndRecovers(t *testing.T) {
+	var broken atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/streams" {
+			_, _ = io.WriteString(w, `{}`)
+		} else if broken.Load() {
+			_, _ = io.WriteString(w, "digraph {\nunknown=secret;\n}")
+		} else {
+			_, _ = io.WriteString(w, "digraph {\n1 [group=consumer, label=\"mse/fmp4\", title=\"source=secret\"];\n}")
+		}
+	}))
+	defer upstream.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	manager, err := audit.New(config.Config{Go2RTCURL: upstream.URL, PollInterval: config.Duration(10 * time.Millisecond)}, s, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); manager.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	handler := New(manager, s, time.UTC, log)
+	waitStatus := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/audit/api/v1/graph", nil))
+			if recorder.Code == want {
+				if strings.Contains(recorder.Body.String(), "secret") {
+					t.Fatal("graph response leaked a secret")
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("graph endpoint did not reach status %d", want)
+	}
+	waitStatus(http.StatusOK)
+	broken.Store(true)
+	waitStatus(http.StatusServiceUnavailable)
+	broken.Store(false)
+	waitStatus(http.StatusOK)
 }
 
 func TestDashboardUserAgentVisibility(t *testing.T) {

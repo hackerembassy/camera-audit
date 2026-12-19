@@ -8,11 +8,12 @@
     if (className) { cell.className = className; }
     cell.appendChild(content); row.appendChild(cell);
   }
-  function addExpected(row, expected) {
+  function addExpected(row, expected, pendingUntil) {
     var cell = document.createElement("td");
     var label = document.createElement("strong");
-    label.textContent = expected ? "yes" : "no";
-    label.className = expected ? "ok" : "bad";
+    var pending = pendingUntil && Date.parse(pendingUntil) > Date.now();
+    label.textContent = pending ? "checking" : expected ? "yes" : "no";
+    label.className = pending ? "muted" : expected ? "ok" : "bad";
     cell.appendChild(label); row.appendChild(cell);
   }
   function renderRows(id, items, columns, render) {

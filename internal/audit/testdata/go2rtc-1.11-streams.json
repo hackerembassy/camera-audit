@@ -1,0 +1,25 @@
+{
+  "downstairs": {
+    "producers": [
+      {"id":84,"format_name":"rtsp","protocol":"rtsp+tcp","url":"rtsp://camera.example/live","medias":["audio, recvonly, PCMA/8000"],"receivers":[{"id":118,"codec":{"codec_name":"pcm_alaw","sample_rate":8000},"bytes":1000}]},
+      {"id":120,"format_name":"nut","protocol":"pipe","source":"ffmpeg:downstairs#audio=aac#audio=opus","url":"ffmpeg:downstairs#audio=aac#audio=opus","medias":["audio, recvonly, MPEG4-GENERIC/8000"],"receivers":[{"id":121,"codec":{"codec_name":"aac","sample_rate":8000},"bytes":900}]}
+    ],
+    "consumers":[{"id":117,"format_name":"nut","protocol":"pipe","source":"ffmpeg:downstairs#audio=aac#audio=opus","medias":["audio, sendonly, PCMA/8000"],"senders":[{"id":119,"parent":118,"bytes":1000}],"bytes_send":1000}]
+  },
+  "workshop": {
+    "producers":[{"id":211,"format_name":"rtsp","protocol":"rtsp+tcp","source":"ffmpeg:workshop#audio=aac#output=rtsp","url":"ffmpeg:workshop#audio=aac#output=rtsp"}],
+    "consumers":[{"id":210,"format_name":"nut","protocol":"pipe","source":"ffmpeg:workshop#audio=aac#output=rtsp","medias":["audio, sendonly, PCMA/8000"],"bytes_send":1000}]
+  },
+  "startup": {
+    "producers":[{"url":"ffmpeg:startup#audio=opus"}],
+    "consumers":[{"id":310,"format_name":"nut","protocol":"pipe","source":"ffmpeg:startup#audio=opus","bytes_send":200}]
+  },
+  "doorbell_sub": {
+    "producers":[{"url":"rtsp://camera.example/sub"}],
+    "consumers":[{"id":14005,"format_name":"webrtc","protocol":"ws+tcp","remote_addr":"192.0.2.25:5000","user_agent":"Mozilla/5.0 AppleWebKit/605.1.15"}]
+  },
+  "shared_sub": {
+    "producers":[{"url":"rtsp://camera.example/shared"}],
+    "consumers":[{"id":440,"format_name":"mse/fmp4","protocol":"ws+tcp","remote_addr":"192.0.2.26:5001","user_agent":"Mozilla/5.0 AppleWebKit/605.1.15"}]
+  }
+}

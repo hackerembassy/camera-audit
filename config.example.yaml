@@ -79,6 +79,17 @@ birdseye_cameras: []
 #   - workshop
 #   - electronics_room
 
+# Map go2rtc stream names to the physical Frigate cameras whose rooms they
+# show. Copy these from each camera's Frigate live.streams configuration;
+# unmapped stream names keep their existing, separate privacy sensor.
+# A shared stream can activate more than one camera. Audit history retains the
+# original stream name. Restart the daemon after changing this mapping.
+stream_cameras: {}
+# stream_cameras:
+#   doorbell: [doorbell]
+#   doorbell_sub: [doorbell]
+#   shared_entrance: [front_door, driveway]
+
 # First matching rule wins. Suppressed connections are retained in history but
 # do not activate room privacy alerts.
 rules:

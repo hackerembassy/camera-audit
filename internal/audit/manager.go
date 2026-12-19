@@ -6,8 +6,10 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +35,7 @@ type signal struct {
 type liveHTTP struct {
 	camera     string
 	suppressed bool
+	stream     bool
 }
 
 type activityLease struct {
@@ -54,6 +57,8 @@ type AvailabilityObserver func(available bool)
 type RecordingObserver func(event model.Event)
 
 const streamCheckpointInterval = 5 * time.Minute
+const ffmpegPipeGrace = 10 * time.Second
+const ffmpegPipeRule = "go2rtc-ffmpeg-pipe"
 
 type Manager struct {
 	mu sync.RWMutex
@@ -79,6 +84,8 @@ type Manager struct {
 	lastPoll             time.Time
 	fresh                bool
 	dot                  string
+	graphAvailable       bool
+	pendingPipeAlerts    map[string]bool
 	observer             PrivacyObserver
 	availabilityObserver AvailabilityObserver
 	recordingObserver    RecordingObserver
@@ -91,6 +98,7 @@ func New(cfg config.Config, s *store.Store, log *slog.Logger) (*Manager, error) 
 		liveHTTP: make(map[int64]liveHTTP), leases: make(map[string]activityLease),
 		privacy: make(map[string]bool), zeroSince: make(map[string]time.Time),
 		birdseyeControlConns: make(map[uint64]birdseyeControl),
+		pendingPipeAlerts:    make(map[string]bool),
 	}
 	for _, r := range cfg.Rules {
 		cr := compiledRule{Rule: r}
@@ -240,10 +248,14 @@ func (m *Manager) poll(ctx context.Context) {
 	wasFresh := m.fresh
 	m.fresh = true
 	m.lastPoll = now
+	carried := make(map[string]*model.ActiveSession)
 	if !wasFresh {
 		// We cannot prove that a connection survived the observation gap. Close
 		// the old intervals and let this successful snapshot establish new ones.
 		for key, session := range m.sessions {
+			if session.PrivacyPendingUntil != nil {
+				carried[key] = session
+			}
 			if err := m.store.EndStream(ctx, session.EventID, now, session.LastSeenAt); err != nil {
 				m.log.Error("close pre-outage stream session", "error", err)
 			}
@@ -254,38 +266,61 @@ func (m *Manager) poll(ctx context.Context) {
 	var discovered []string
 	for camera, stream := range streams {
 		if camera != "birdseye" {
-			if _, known := m.privacy[camera]; !known {
-				m.privacy[camera] = false
-				discovered = append(discovered, camera)
+			for _, physical := range m.privacyTargets(camera) {
+				if _, known := m.privacy[physical]; !known {
+					m.privacy[physical] = false
+					discovered = append(discovered, physical)
+				}
 			}
 		}
 		for _, c := range stream.Consumers {
 			actor, actorType, confidence, suppressed, rule := m.classify(camera, c.Protocol, c.RemoteAddr, c.UserAgent)
-			if rule == "" && isFFmpegPipeConsumer(camera, c, streams) {
-				actor, actorType, confidence, suppressed, rule = "go2rtc FFmpeg", "service", "service/device", true, "go2rtc-ffmpeg-pipe"
+			candidate := rule == "" && isFFmpegPipeCandidate(camera, c, streams)
+			if candidate && hasFFmpegProducer(c.Source, streams) {
+				actor, actorType, confidence, suppressed, rule = "go2rtc FFmpeg", "service", "service/device", true, ffmpegPipeRule
 			}
 			key := fmt.Sprintf("%s/%d", camera, c.ID)
 			seen[key] = true
+			var previousPending *model.ActiveSession
+			if old := carried[key]; old != nil && candidate && old.Protocol == c.Protocol && old.PipeSource == c.Source {
+				previousPending = old
+				delete(carried, key)
+				if rule == ffmpegPipeRule && now.Before(*old.PrivacyPendingUntil) {
+					m.resolvePendingPipe(ctx, old)
+				} else if rule == ffmpegPipeRule {
+					m.alertPendingPipe(old.Camera)
+				}
+			}
 			if existing := m.sessions[key]; existing != nil {
+				if existing.PrivacyPendingUntil != nil && existing.PipeSource == c.Source && candidate && rule == ffmpegPipeRule && now.Before(*existing.PrivacyPendingUntil) {
+					m.resolvePendingPipe(ctx, existing)
+					existing.Actor, existing.ActorType, existing.Confidence = actor, actorType, confidence
+					existing.Suppressed, existing.SuppressionRule = suppressed, rule
+					existing.PrivacyPendingUntil = nil
+				}
 				if existing.Protocol == c.Protocol && existing.RemoteAddr == hostOnly(c.RemoteAddr) && existing.UserAgent == c.UserAgent &&
-					(existing.SuppressionRule == "go2rtc-ffmpeg-pipe") == (rule == "go2rtc-ffmpeg-pipe") {
+					(c.Protocol != "pipe" || existing.PipeSource == c.Source) &&
+					(existing.SuppressionRule == ffmpegPipeRule) == (rule == ffmpegPipeRule) {
 					existing.Misses = 0
 					existing.LastSeenAt = now
 					if existing.EventID == 0 {
 						e := model.Event{Kind: "stream", Camera: camera, Actor: existing.Actor, ActorType: existing.ActorType, Confidence: existing.Confidence, Protocol: existing.Protocol, RemoteAddr: existing.RemoteAddr, UserAgent: existing.UserAgent, Suppressed: existing.Suppressed, SuppressionRule: existing.SuppressionRule, StartedAt: existing.StartedAt, LastSeenAt: now}
 						existing.EventID, _ = m.store.Start(ctx, e)
 					}
-					if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); rule != "go2rtc-ffmpeg-pipe" && now.Sub(existing.StartedAt) <= 15*time.Second && (ok || sig.confidence == "ambiguous") {
+					if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); rule != ffmpegPipeRule && now.Sub(existing.StartedAt) <= 15*time.Second && (ok || sig.confidence == "ambiguous") {
 						m.upgradeSessionIdentityLocked(ctx, existing, sig)
 					}
 					continue
+				}
+				if existing.PrivacyPendingUntil != nil {
+					m.alertPendingPipe(existing.Camera)
 				}
 				if err := m.store.EndStream(ctx, existing.EventID, now, existing.LastSeenAt); err != nil {
 					m.log.Error("close reused go2rtc connection ID", "error", err)
 				}
 				delete(m.sessions, key)
 			}
-			if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); rule != "go2rtc-ffmpeg-pipe" && ok {
+			if sig, ok := m.matchSignal(camera, c.RemoteAddr, c.UserAgent, now); rule != ffmpegPipeRule && ok {
 				actor, actorType, confidence = sig.actor, sig.actorType, sig.confidence
 			}
 			e := model.Event{Kind: "stream", Actor: actor, ActorType: actorType, Confidence: confidence,
@@ -299,6 +334,20 @@ func (m *Manager) poll(ctx context.Context) {
 				Actor: actor, ActorType: actorType, Confidence: confidence, Protocol: c.Protocol,
 				RemoteAddr: hostOnly(c.RemoteAddr), UserAgent: c.UserAgent, Suppressed: suppressed,
 				SuppressionRule: rule, StartedAt: now, LastSeenAt: now}
+			if c.Protocol == "pipe" {
+				m.sessions[key].PipeSource = c.Source
+			}
+			if candidate && rule != ffmpegPipeRule {
+				until := now.Add(ffmpegPipeGrace)
+				if previousPending != nil {
+					until = *previousPending.PrivacyPendingUntil
+					m.sessions[key].PendingHistoryIDs = append([]int64(nil), previousPending.PendingHistoryIDs...)
+					if previousPending.EventID != 0 {
+						m.sessions[key].PendingHistoryIDs = append(m.sessions[key].PendingHistoryIDs, previousPending.EventID)
+					}
+				}
+				m.sessions[key].PrivacyPendingUntil = &until
+			}
 		}
 	}
 	for key, session := range m.sessions {
@@ -311,10 +360,16 @@ func (m *Manager) poll(ctx context.Context) {
 		if session.Misses < 2 {
 			continue
 		}
+		if session.PrivacyPendingUntil != nil {
+			m.alertPendingPipe(session.Camera)
+		}
 		if err := m.store.EndStream(ctx, session.EventID, now, session.LastSeenAt); err != nil {
 			m.log.Error("persist stream end", "error", err)
 		}
 		delete(m.sessions, key)
+	}
+	for _, session := range carried {
+		m.alertPendingPipe(session.Camera)
 	}
 	m.checkpointStreamsLocked(ctx, now)
 	m.pruneSignalsLocked(now)
@@ -331,25 +386,106 @@ func (m *Manager) poll(ctx context.Context) {
 	}
 }
 
-// go2rtc 1.11 connects a named stream to its local FFmpeg process using a
-// NUT pipe. Require the matching producer as well as the exact input stream;
-// an arbitrary pipe or a source claiming another camera remains a viewer.
-func isFFmpegPipeConsumer(camera string, c model.Consumer, streams map[string]model.Stream) bool {
+func (m *Manager) alertPendingPipe(camera string) {
+	if m.pendingPipeAlerts == nil {
+		m.pendingPipeAlerts = make(map[string]bool)
+	}
+	m.pendingPipeAlerts[camera] = true
+}
+
+func (m *Manager) resolvePendingPipe(ctx context.Context, session *model.ActiveSession) {
+	for _, id := range append(slices.Clone(session.PendingHistoryIDs), session.EventID) {
+		if err := m.store.ResolveFFmpegPipe(ctx, id, ffmpegPipeRule); err != nil {
+			m.log.Error("resolve FFmpeg pipe history", "error", err)
+		}
+	}
+	session.PendingHistoryIDs = nil
+}
+
+// go2rtc aliases can list the same consumer under several stream names. Only
+// accept an alias when the named input stream exposes that same consumer ID.
+func isFFmpegPipeCandidate(camera string, c model.Consumer, streams map[string]model.Stream) bool {
 	if c.Protocol != "pipe" || c.FormatName != "nut" || c.RemoteAddr != "" || c.UserAgent != "" {
 		return false
 	}
-	prefix := "ffmpeg:" + camera
-	if c.Source != prefix && !strings.HasPrefix(c.Source, prefix+"#") {
+	input, _, ok := ffmpegSource(c.Source)
+	if !ok {
 		return false
 	}
+	if input == camera {
+		return true
+	}
+	for _, canonical := range streams[input].Consumers {
+		if canonical.ID == c.ID && c.ID != 0 && canonical.Source == c.Source && canonical.FormatName == c.FormatName && canonical.Protocol == c.Protocol && canonical.RemoteAddr == c.RemoteAddr && canonical.UserAgent == c.UserAgent {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFFmpegProducer(source string, streams map[string]model.Stream) bool {
 	for _, stream := range streams {
 		for _, producer := range stream.Producers {
-			if producer.Protocol == "pipe" && producer.FormatName == "nut" && producer.Source == c.Source {
+			// During startup go2rtc emits only the configured URL; after opening
+			// the output it emits Source, regardless of the output transport.
+			if producer.Source == source || (producer.Source == "" && producer.Protocol == "" &&
+				((producer.FormatName == "" && producer.URL == source) ||
+					((producer.FormatName == "" || producer.FormatName == "ffmpeg") && matchesAutoFFmpegSource(producer.URL, source)))) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// ffmpegSource follows go2rtc's fragment parser; it does not URL-decode its
+// parameters. Do not emit the source in logs or in the audit API.
+func ffmpegSource(raw string) (string, url.Values, bool) {
+	name, fragment, _ := strings.Cut(raw, "#")
+	name, ok := strings.CutPrefix(name, "ffmpeg:")
+	if !ok || name == "" || strings.Contains(name, "://") {
+		return "", nil, false
+	}
+	params := make(url.Values)
+	if fragment != "" {
+		for _, part := range strings.Split(fragment, "#") {
+			key, value, _ := strings.Cut(part, "=")
+			if key == "" {
+				return "", nil, false
+			}
+			params[key] = append(params[key], value)
+		}
+	}
+	return name, params, true
+}
+
+// go2rtc's audio=auto producer rewrites just the audio parameter after codec
+// selection; its other fragment parameters can be emitted in any key order.
+func matchesAutoFFmpegSource(configured, actual string) bool {
+	wantName, want, ok := ffmpegSource(configured)
+	if !ok || !slices.Equal(want["audio"], []string{"auto"}) || len(want["video"]) != 0 {
+		return false
+	}
+	gotName, got, ok := ffmpegSource(actual)
+	if !ok || gotName != wantName || len(got["audio"]) != 1 {
+		return false
+	}
+	switch got["audio"][0] {
+	case "opus/16000", "aac/16000", "pcml/16000", "pcm/16000", "pcma/16000", "pcmu/16000", "pcml/8000", "pcm/8000", "pcma/8000", "pcmu/8000":
+	default:
+		return false
+	}
+	delete(want, "audio")
+	delete(got, "audio")
+	if len(want) != len(got) {
+		return false
+	}
+	for key, values := range want {
+		if !slices.Equal(values, got[key]) {
+			return false
+		}
+	}
+	return true
 }
 
 func shouldUpgradeIdentity(current, candidate string) bool {
@@ -418,6 +554,10 @@ func (m *Manager) runDOT(ctx context.Context) {
 func (m *Manager) refreshDOT(ctx context.Context) {
 	dot, err := m.client.SanitizedDOT(ctx)
 	if err != nil {
+		m.mu.Lock()
+		m.dot = ""
+		m.graphAvailable = false
+		m.mu.Unlock()
 		if ctx.Err() == nil {
 			m.log.Debug("fetch go2rtc graph", "error", err)
 		}
@@ -425,6 +565,7 @@ func (m *Manager) refreshDOT(ctx context.Context) {
 	}
 	m.mu.Lock()
 	m.dot = dot
+	m.graphAvailable = true
 	m.mu.Unlock()
 }
 
@@ -655,7 +796,7 @@ func (m *Manager) StartHTTP(ctx context.Context, kind, camera, details, actor, a
 		return 0
 	} else if httpAccessAffectsPrivacy(kind) {
 		m.mu.Lock()
-		m.liveHTTP[id] = liveHTTP{camera: camera, suppressed: suppressed}
+		m.liveHTTP[id] = liveHTTP{camera: camera, suppressed: suppressed, stream: kind == "mse"}
 		m.mu.Unlock()
 	}
 	return id
@@ -728,15 +869,24 @@ func (m *Manager) tick(now time.Time) {
 			delete(m.leases, key)
 		}
 	}
+	streams := make(map[string]bool)
 	raw := make(map[string]bool)
+	for stream := range m.pendingPipeAlerts {
+		streams[stream] = true
+		delete(m.pendingPipeAlerts, stream)
+	}
 	for _, s := range m.sessions {
-		if !s.Suppressed {
-			raw[s.Camera] = true
+		if !s.Suppressed && (s.PrivacyPendingUntil == nil || !now.Before(*s.PrivacyPendingUntil)) {
+			streams[s.Camera] = true
 		}
 	}
 	for _, s := range m.liveHTTP {
 		if !s.suppressed {
-			raw[s.camera] = true
+			if s.stream {
+				streams[s.camera] = true
+			} else {
+				raw[s.camera] = true
+			}
 		}
 	}
 	for _, lease := range m.leases {
@@ -744,8 +894,15 @@ func (m *Manager) tick(now time.Time) {
 			raw[lease.camera] = true
 		}
 	}
-	if raw["birdseye"] {
-		delete(raw, "birdseye")
+	birdseyeActive := raw["birdseye"] || streams["birdseye"]
+	delete(raw, "birdseye")
+	delete(streams, "birdseye")
+	for stream := range streams {
+		for _, camera := range m.privacyTargets(stream) {
+			raw[camera] = true
+		}
+	}
+	if birdseyeActive {
 		for _, camera := range m.birdseyeTargetsLocked() {
 			raw[camera] = true
 		}
@@ -830,10 +987,19 @@ func (m *Manager) hasBirdseyeLayoutSocketLocked() bool {
 	return false
 }
 
+// Keep stream names in audit events while aggregating privacy for physical
+// cameras. Birdseye's layout already contains camera names and bypasses this.
+func (m *Manager) privacyTargets(stream string) []string {
+	if cameras := m.cfg.StreamCameras[stream]; len(cameras) != 0 {
+		return cameras
+	}
+	return []string{stream}
+}
+
 func (m *Manager) Current() model.Current {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	c := model.Current{Fresh: m.fresh, LastPoll: m.lastPoll, Privacy: make(map[string]bool), SanitizedGraph: m.dot}
+	c := model.Current{Fresh: m.fresh, LastPoll: m.lastPoll, Privacy: make(map[string]bool), SanitizedGraph: m.dot, GraphAvailable: m.graphAvailable}
 	c.BirdseyeLayout = m.birdseyeTargetsLocked()
 	if m.hasBirdseyeLayoutSocketLocked() {
 		c.BirdseyeLayoutSource = "websocket"

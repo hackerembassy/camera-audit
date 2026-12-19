@@ -23,7 +23,7 @@
     ui.renderRows("privacy-rows", data.privacy, 2, function (row, item) { ui.addCell(row, item.camera); ui.addCell(row, item.active ? "VIEWED" : "clear", item.active ? "bad" : "ok"); });
     ui.renderRows("session-rows", data.sessions, 9, function (row, item) {
       ui.addCell(row, item.last_seen_at); ui.addCell(row, item.started_at); ui.addCell(row, item.camera); ui.addCell(row, item.actor); ui.addCell(row, item.identity_confidence);
-      ui.addCell(row, item.protocol); ui.addCell(row, item.remote_addr, "", true); ui.addCell(row, item.user_agent, "ua", true); ui.addExpected(row, item.expected);
+      ui.addCell(row, item.protocol); ui.addCell(row, item.remote_addr, "", true); ui.addCell(row, item.user_agent, "ua", true); ui.addExpected(row, item.expected, item.privacy_pending_until);
     });
     ui.renderRows("activity-rows", data.activities, 3, function (row, item) { ui.addCell(row, item.actor); ui.addCell(row, item.remote_addr, "", true); ui.addCell(row, item.last_seen); });
     ui.byID("update-state").textContent = "updated automatically"; ui.byID("update-state").className = "";
@@ -37,7 +37,7 @@
   async function refreshGraph() {
     if (graphLoading) { return; } graphLoading = true;
     try { var response = await fetch("/audit/api/v1/graph", {cache: "no-store"}); if (!response.ok) { throw new Error("HTTP " + response.status); } var dot = await response.text(); if (dot !== lastGraph) { renderGraph(dot); lastGraph = dot; } }
-    catch (error) { ui.byID("graph-state").textContent = "Graph update failed; retrying"; ui.byID("graph-state").className = "bad"; }
+    catch (error) { if (graphNetwork) { graphNetwork.destroy(); graphNetwork = null; } lastGraph = null; ui.byID("graph-state").textContent = "Graph unavailable; retrying"; ui.byID("graph-state").className = "bad"; }
     finally { graphLoading = false; }
   }
   function refreshVisible() { if (!document.hidden) { refresh(); refreshGraph(); } }

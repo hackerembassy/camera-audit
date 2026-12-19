@@ -91,6 +91,7 @@ type Config struct {
 	PrivacyClearDelay            Duration             `yaml:"privacy_clear_delay"`
 	Retention                    Duration             `yaml:"retention"`
 	BirdseyeCameras              []string             `yaml:"birdseye_cameras"`
+	StreamCameras                map[string][]string  `yaml:"stream_cameras"`
 	Rules                        []Rule               `yaml:"rules"`
 	MQTT                         MQTT                 `yaml:"mqtt"`
 	Telegram                     Telegram             `yaml:"telegram"`
@@ -166,6 +167,18 @@ func Load(path string) (Config, error) {
 	for _, raw := range c.TrustedProxies {
 		if _, err := netip.ParsePrefix(raw); err != nil {
 			return Config{}, fmt.Errorf("trusted proxy %q: %w", raw, err)
+		}
+	}
+	for stream, cameras := range c.StreamCameras {
+		if stream == "" || strings.TrimSpace(stream) != stream || stream == "birdseye" || len(cameras) == 0 {
+			return Config{}, fmt.Errorf("stream_cameras requires a nonempty stream name other than birdseye and at least one camera")
+		}
+		seen := make(map[string]bool, len(cameras))
+		for _, camera := range cameras {
+			if camera == "" || camera == "birdseye" || strings.TrimSpace(camera) != camera || strings.ContainsAny(camera, "/+#\r\n\t ") || seen[camera] {
+				return Config{}, fmt.Errorf("stream_cameras %q has an invalid or duplicate camera %q", stream, camera)
+			}
+			seen[camera] = true
 		}
 	}
 	for i, r := range c.Rules {

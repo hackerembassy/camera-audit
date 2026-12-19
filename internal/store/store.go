@@ -172,6 +172,16 @@ func (s *Store) UpdateEventIdentity(ctx context.Context, id int64, actor, actorT
 	return err
 }
 
+// ResolveFFmpegPipe records evidence obtained during the bounded verification
+// window, including for an interval closed when polling was interrupted.
+func (s *Store) ResolveFFmpegPipe(ctx context.Context, id int64, rule string) error {
+	if id == 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE events SET actor='go2rtc FFmpeg',actor_type='service',confidence='service/device',suppressed=1,suppression_rule=? WHERE id=? AND kind='stream'`, rule, id)
+	return err
+}
+
 // TouchEvents checkpoints multiple active events in one SQLite transaction.
 // The caller supplies each event's actual observation time, which may differ
 // when a consumer has missed one inventory but has not yet been closed.

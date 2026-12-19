@@ -82,15 +82,26 @@ Frigate's `/live/jsmpeg/birdseye` or go2rtc request identifies the viewer and th
 
 ## Exclusions
 
-Rules are evaluated in order and can match stream glob, remote CIDR, protocol, and user-agent regular expression. An excluded connection is still written to history with the matching rule, but it does not activate MQTT privacy state. Producers such as camera and doorbell sources are never counted because only go2rtc `consumers` are audited. When no rule matches, a go2rtc NUT pipe consumer is classified as the internal FFmpeg service only if its named-stream source has a matching pipe producer in the same inventory. Other pipe consumers remain unsuppressed. Classification changes create a new history interval; existing historical entries are not rewritten.
+Rules are evaluated in order and can match stream glob, remote CIDR, protocol, and user-agent regular expression. An excluded connection is still written to history with the matching rule, but it does not activate MQTT privacy state. Producers such as camera and doorbell sources are never counted because only go2rtc `consumers` are audited. When no rule matches, a go2rtc NUT input pipe is classified as an internal FFmpeg service when the inventory has a matching producer source or an unopened producer's configured URL; the producer can use any output transport. The supported `audio=auto` rewrites and aliases with the same consumer ID are recognized. If a plausible pipe has no matching producer, it remains an unknown audit event and privacy waits up to 10 seconds for evidence. It alerts at expiry, or when it disappears unconfirmed; the existing privacy clear delay applies after a short-lived alert. Polling interruptions do not reset the deadline, and intervals on either side of an outage remain separate. A pipe confirmed during its verification window updates the corresponding pending history to identify the internal service. Other unknown consumers alert immediately.
 
-The graph keeps the connection topology and labels but removes all node tooltips, because go2rtc includes source URLs and other potentially secret values in them. Unexpected DOT formats are rejected rather than exposed.
+The graph keeps the connection topology and labels but removes all node tooltips, because go2rtc includes source URLs and other potentially secret values in them. Unexpected DOT formats are rejected rather than exposed. If fetching or sanitizing fails, the graph is cleared and the graph endpoint reports unavailable until it recovers.
 
 Home Assistant is not excluded by default: viewing through HA should warn the room even though the individual HA user cannot be identified.
 
 ## MQTT behavior
 
-For each observed camera, MQTT Discovery creates an occupancy-class binary sensor named `<camera> external viewer active`. Only `ON`, `OFF`, and availability are published—never usernames, IP addresses, or counts. State turns on immediately and clears after 30 uninterrupted seconds without an unsuppressed viewer. The blueprint triggers only on a real `off` to `on` transition.
+For each observed camera, MQTT Discovery creates an occupancy-class binary sensor named `<camera> external viewer active`. Only `ON`, `OFF`, and availability are published—never usernames, IP addresses, or counts. State turns on immediately, except for the bounded FFmpeg startup check described above, and clears after 30 uninterrupted seconds without an unsuppressed viewer. The blueprint triggers only on a real `off` to `on` transition.
+
+Set `stream_cameras` to map each go2rtc stream to its physical Frigate camera or cameras. For example, if Frigate's `cameras.doorbell.live.streams` lists `doorbell` and `doorbell_sub`, configure:
+
+```yaml
+stream_cameras:
+  doorbell: [doorbell]
+  doorbell_sub: [doorbell]
+  shared_entrance: [front_door, driveway]
+```
+
+This mapping is explicit and is not fetched from Frigate; keep it in sync with Frigate's configuration and restart the daemon after changes. Unmapped streams retain their own privacy sensors. Activity on any mapped stream turns on all its physical camera sensors, and a sensor remains on until all mapped activity clears. Birdseye's camera layout already contains physical camera names and is not remapped. Audit sessions and history retain their original stream names. Existing Home Assistant automations that use substream sensors should be updated to use the mapped physical camera sensor.
 
 Viewer states are retained so Home Assistant recovers promptly after its own restart. An ordered background worker delivers MQTT updates and reconciles reconnect replay with the latest state; broker delays do not block consumer polling. On every daemon MQTT connection, `camera-audit` subscribes to `<topic_prefix>/+/viewer`, clears retained `ON` values that are not active in the current process, and then republishes current state. A graceful shutdown also publishes `OFF` for every known camera before marking the device offline. The MQTT account therefore needs subscribe permission for `<topic_prefix>/+/viewer` in addition to its existing publish permissions. A genuinely active viewer may briefly transition through `OFF` during a full daemon restart and is restored to `ON` by the first go2rtc poll.
 

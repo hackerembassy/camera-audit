@@ -37,21 +37,24 @@ type Stream struct {
 }
 
 type ActiveSession struct {
-	Key             string    `json:"key"`
-	EventID         int64     `json:"event_id"`
-	Camera          string    `json:"camera"`
-	ConnectionID    uint32    `json:"connection_id"`
-	Actor           string    `json:"actor"`
-	ActorType       string    `json:"actor_type"`
-	Confidence      string    `json:"identity_confidence"`
-	Protocol        string    `json:"protocol"`
-	RemoteAddr      string    `json:"remote_addr"`
-	UserAgent       string    `json:"user_agent"`
-	Suppressed      bool      `json:"suppressed"`
-	SuppressionRule string    `json:"suppression_rule,omitempty"`
-	StartedAt       time.Time `json:"started_at"`
-	LastSeenAt      time.Time `json:"last_seen_at"`
-	Misses          int       `json:"-"`
+	Key                 string     `json:"key"`
+	EventID             int64      `json:"event_id"`
+	Camera              string     `json:"camera"`
+	ConnectionID        uint32     `json:"connection_id"`
+	Actor               string     `json:"actor"`
+	ActorType           string     `json:"actor_type"`
+	Confidence          string     `json:"identity_confidence"`
+	Protocol            string     `json:"protocol"`
+	RemoteAddr          string     `json:"remote_addr"`
+	UserAgent           string     `json:"user_agent"`
+	Suppressed          bool       `json:"suppressed"`
+	SuppressionRule     string     `json:"suppression_rule,omitempty"`
+	StartedAt           time.Time  `json:"started_at"`
+	LastSeenAt          time.Time  `json:"last_seen_at"`
+	Misses              int        `json:"-"`
+	PipeSource          string     `json:"-"`
+	PendingHistoryIDs   []int64    `json:"-"`
+	PrivacyPendingUntil *time.Time `json:"privacy_pending_until,omitempty"`
 }
 
 type Activity struct {
@@ -71,4 +74,5 @@ type Current struct {
 	BirdseyeLayout       []string        `json:"birdseye_layout"`
 	BirdseyeLayoutSource string          `json:"birdseye_layout_source"`
 	SanitizedGraph       string          `json:"sanitized_graph,omitempty"`
+	GraphAvailable       bool            `json:"graph_available"`
 }

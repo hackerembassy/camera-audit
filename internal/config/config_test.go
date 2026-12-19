@@ -25,6 +25,36 @@ func TestLoadDefaultsAndEnvironment(t *testing.T) {
 	}
 }
 
+func TestLoadStreamCameraMappings(t *testing.T) {
+	for _, tt := range []struct {
+		name, mapping string
+		valid         bool
+	}{
+		{"Frigate main and sub streams", "  front: [front]\n  front_sub: [front]\n  shared: [front, driveway]\n", true},
+		{"empty targets", "  front_sub: []\n", false},
+		{"empty stream", "  '': [front]\n", false},
+		{"reserved birdseye stream", "  birdseye: [front]\n", false},
+		{"reserved camera", "  front_sub: [birdseye]\n", false},
+		{"duplicate camera", "  shared: [front, front]\n", false},
+		{"invalid camera topic", "  front_sub: ['front/room']\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.yaml")
+			data := "frigate_url: https://frigate:8971\ngo2rtc_url: http://frigate:1984\ndatabase: audit.db\ntrusted_proxies: [127.0.0.0/8]\nstream_cameras:\n" + tt.mapping
+			if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(p)
+			if (err == nil) != tt.valid {
+				t.Fatalf("Load() error=%v, valid=%v", err, tt.valid)
+			}
+			if tt.valid && (len(cfg.StreamCameras["shared"]) != 2 || cfg.StreamCameras["front_sub"][0] != "front") {
+				t.Fatalf("mappings lost: %#v", cfg.StreamCameras)
+			}
+		})
+	}
+}
+
 func TestLoadValidatesHomeAssistantIngress(t *testing.T) {
 	valid := `
 home_assistant_ingress:

@@ -41,15 +41,16 @@ type dashboardEvent struct {
 }
 
 type dashboardSession struct {
-	Camera     string `json:"camera"`
-	Actor      string `json:"actor"`
-	Confidence string `json:"identity_confidence"`
-	Protocol   string `json:"protocol"`
-	RemoteAddr string `json:"remote_addr"`
-	UserAgent  string `json:"user_agent,omitempty"`
-	Expected   bool   `json:"expected"`
-	StartedAt  string `json:"started_at"`
-	LastSeenAt string `json:"last_seen_at"`
+	Camera              string     `json:"camera"`
+	Actor               string     `json:"actor"`
+	Confidence          string     `json:"identity_confidence"`
+	Protocol            string     `json:"protocol"`
+	RemoteAddr          string     `json:"remote_addr"`
+	UserAgent           string     `json:"user_agent,omitempty"`
+	Expected            bool       `json:"expected"`
+	StartedAt           string     `json:"started_at"`
+	LastSeenAt          string     `json:"last_seen_at"`
+	PrivacyPendingUntil *time.Time `json:"privacy_pending_until,omitempty"`
 }
 
 type dashboardPrivacy struct {
@@ -196,6 +197,7 @@ func (h *Handler) dashboardSessions(sessions []model.ActiveSession) []dashboardS
 			Protocol: session.Protocol, RemoteAddr: session.RemoteAddr,
 			UserAgent: dashboardUserAgent(session.ActorType, session.Suppressed, session.UserAgent),
 			Expected:  session.Suppressed, StartedAt: h.dashboardTime(session.StartedAt), LastSeenAt: h.dashboardTime(session.LastSeenAt),
+			PrivacyPendingUntil: session.PrivacyPendingUntil,
 		})
 	}
 	return out

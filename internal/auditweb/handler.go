@@ -63,8 +63,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, events)
 
 	case "/audit/api/v1/graph":
+		graph := h.manager.Current()
+		w.Header().Set("Cache-Control", "no-store")
+		if !graph.GraphAvailable {
+			http.Error(w, "go2rtc graph unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "text/vnd.graphviz; charset=utf-8")
-		_, _ = w.Write([]byte(h.manager.Current().SanitizedGraph))
+		_, _ = w.Write([]byte(graph.SanitizedGraph))
 	case "/audit/export.csv":
 		h.exportCSV(w, r)
 	case "/audit/assets/audit.css":

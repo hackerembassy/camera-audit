@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -213,6 +214,10 @@ func TestFFmpegPipeConsumerRequiresMatchingLocalProducer(t *testing.T) {
 		want     bool
 	}{
 		{"matching producer", "downstairs", consumer, producer, true},
+		{"RTSP output", "downstairs", consumer, model.Consumer{FormatName: "rtsp", Protocol: "rtsp+tcp", Source: source}, true},
+		{"AAC output", "downstairs", consumer, model.Consumer{FormatName: "adts", Protocol: "pipe", Source: source}, true},
+		{"configured producer during startup", "downstairs", consumer, model.Consumer{URL: source}, true},
+		{"unrelated URL on active producer", "downstairs", consumer, model.Consumer{FormatName: "rtsp", Protocol: "rtsp+tcp", URL: source}, false},
 		{"no producer", "downstairs", consumer, model.Consumer{}, false},
 		{"wrong camera", "fridge", consumer, producer, false},
 		{"different source", "downstairs", consumer, model.Consumer{FormatName: "nut", Protocol: "pipe", Source: "ffmpeg:downstairs#audio=other"}, false},
@@ -222,11 +227,558 @@ func TestFFmpegPipeConsumerRequiresMatchingLocalProducer(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			streams := map[string]model.Stream{"output": {Producers: []model.Consumer{tt.producer}}}
-			if got := isFFmpegPipeConsumer(tt.camera, tt.consumer, streams); got != tt.want {
-				t.Fatalf("isFFmpegPipeConsumer()=%v want %v", got, tt.want)
+			if got := isFFmpegPipeCandidate(tt.camera, tt.consumer, streams) && hasFFmpegProducer(tt.consumer.Source, streams); got != tt.want {
+				t.Fatalf("FFmpeg pipe classification=%v want %v", got, tt.want)
 			}
 		})
 	}
+}
+
+func TestAutoFFmpegSourceMatchesGo2RTC111Rewrites(t *testing.T) {
+	for _, tt := range []struct {
+		name, configured, actual string
+		want                     bool
+	}{
+		{"opus with reordered options", "ffmpeg:room#audio=auto#output=rtsp#hardware", "ffmpeg:room#audio=opus/16000#hardware=#output=rtsp", true},
+		{"aac", "ffmpeg:room#audio=auto", "ffmpeg:room#audio=aac/16000", true},
+		{"pcm", "ffmpeg:room#audio=auto", "ffmpeg:room#audio=pcma/8000", true},
+		{"different camera", "ffmpeg:room#audio=auto", "ffmpeg:other#audio=opus/16000", false},
+		{"different option", "ffmpeg:room#audio=auto#output=rtsp", "ffmpeg:room#audio=opus/16000#output=nut", false},
+		{"extra option", "ffmpeg:room#audio=auto", "ffmpeg:room#audio=opus/16000#hardware", false},
+		{"unsupported codec", "ffmpeg:room#audio=auto", "ffmpeg:room#audio=flac", false},
+		{"multiple audio", "ffmpeg:room#audio=auto", "ffmpeg:room#audio=opus/16000#audio=aac/16000", false},
+		{"video parameter", "ffmpeg:room#audio=auto#video=h264", "ffmpeg:room#audio=opus/16000#video=h264", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := matchesAutoFFmpegSource(tt.configured, tt.actual); got != tt.want {
+				t.Fatalf("matchesAutoFFmpegSource=%v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAutoFFmpegStartupInventoryRecognized(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// During Start, go2rtc serializes the wrapper as format_name=ffmpeg
+		// and appends its configured URL, while its input uses the new codec.
+		_, _ = io.WriteString(w, `{"room":{"producers":[{"id":7,"format_name":"ffmpeg","url":"ffmpeg:room#audio=auto#output=rtsp#hardware"}],"consumers":[{"id":8,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus/16000#hardware=#output=rtsp","bytes_send":1000}]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.poll(context.Background())
+	m.tick(time.Now().Add(45 * time.Second))
+	current := m.Current()
+	if len(current.Sessions) != 1 || !current.Sessions[0].Suppressed || current.Sessions[0].PrivacyPendingUntil != nil || current.Privacy["room"] {
+		t.Fatalf("auto startup not recognized: %#v", current)
+	}
+	events, err := s.RecentStreams(context.Background(), 10, "room")
+	if err != nil || len(events) != 1 || !events[0].Suppressed || events[0].Actor != "go2rtc FFmpeg" {
+		t.Fatalf("auto startup history=%#v err=%v", events, err)
+	}
+}
+
+func TestFFmpegPipeAliasesRequireSameConsumerEvidence(t *testing.T) {
+	source := "ffmpeg:main#audio=aac"
+	pipe := model.Consumer{ID: 117, FormatName: "nut", Protocol: "pipe", Source: source}
+	streams := map[string]model.Stream{
+		"main":  {Consumers: []model.Consumer{pipe}, Producers: []model.Consumer{{FormatName: "nut", Protocol: "pipe", Source: source}}},
+		"alias": {Consumers: []model.Consumer{pipe}},
+	}
+	if !isFFmpegPipeCandidate("alias", pipe, streams) || !hasFFmpegProducer(pipe.Source, streams) {
+		t.Fatal("aliased internal pipe was not recognized")
+	}
+	forged := pipe
+	forged.ID++
+	if isFFmpegPipeCandidate("alias", forged, streams) {
+		t.Fatal("alias was accepted without the canonical consumer ID")
+	}
+	delete(streams, "main")
+	if isFFmpegPipeCandidate("alias", pipe, streams) {
+		t.Fatal("alias was accepted without the canonical stream")
+	}
+}
+
+func TestAliasedPipeDoesNotActivateMappedCamera(t *testing.T) {
+	const inventory = `{"main":{"producers":[{"id":120,"format_name":"nut","protocol":"pipe","source":"ffmpeg:main#audio=aac"}],"consumers":[{"id":117,"format_name":"nut","protocol":"pipe","source":"ffmpeg:main#audio=aac"}]},"alias":{"producers":[{"id":120,"format_name":"nut","protocol":"pipe","source":"ffmpeg:main#audio=aac"}],"consumers":[{"id":117,"format_name":"nut","protocol":"pipe","source":"ffmpeg:main#audio=aac"}]}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, inventory) }))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL, StreamCameras: map[string][]string{"main": {"front"}, "alias": {"front"}}}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.poll(context.Background())
+	m.tick(time.Now())
+	current := m.Current()
+	if len(current.Sessions) != 2 || current.Privacy["front"] {
+		t.Fatalf("alias privacy: %#v", current)
+	}
+	for _, session := range current.Sessions {
+		if !session.Suppressed {
+			t.Fatalf("alias pipe was not suppressed: %#v", session)
+		}
+	}
+}
+
+func TestGo2RTC111InventoryPipeAndCameraMapping(t *testing.T) {
+	// Representative /api/streams JSON using the fields serialized by go2rtc
+	// v1.11.0's Stream, pipeConsumer and exec producer implementations.
+	fixture, err := os.ReadFile("testdata/go2rtc-1.11-streams.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(fixture) }))
+	defer server.Close()
+	s, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cfg := config.Config{Go2RTCURL: server.URL, PrivacyClearDelay: config.Duration(time.Second), StreamCameras: map[string][]string{
+		"doorbell_sub": {"doorbell"}, "shared_sub": {"front", "driveway"},
+	}}
+	m, err := New(cfg, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := make(map[string]bool)
+	m.SetObserver(func(camera string, active bool) { states[camera] = active })
+	m.poll(context.Background())
+	m.tick(time.Now())
+	current := m.Current()
+	for _, session := range current.Sessions {
+		switch session.Key {
+		case "downstairs/117", "workshop/210", "startup/310":
+			if !session.Suppressed || session.SuppressionRule != ffmpegPipeRule {
+				t.Fatalf("internal pipe not recognized: %#v", session)
+			}
+		case "doorbell_sub/14005", "shared_sub/440":
+			if session.Suppressed {
+				t.Fatalf("viewer was suppressed: %#v", session)
+			}
+		}
+	}
+	if len(current.Sessions) != 5 {
+		t.Fatalf("sessions=%#v", current.Sessions)
+	}
+	for _, camera := range []string{"doorbell", "front", "driveway"} {
+		if !current.Privacy[camera] || !states[camera] {
+			t.Fatalf("mapped camera %s not active: privacy=%v states=%v", camera, current.Privacy, states)
+		}
+	}
+	for _, camera := range []string{"doorbell_sub", "shared_sub", "downstairs", "workshop", "startup"} {
+		if current.Privacy[camera] {
+			t.Fatalf("unexpected privacy for %s: %v", camera, current.Privacy)
+		}
+	}
+}
+
+func TestFFmpegPipeGraceExpiresWithoutReset(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"room":{"producers":[{"url":"ffmpeg:room#audio=aac"}],"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus/16000"}]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.poll(context.Background())
+	first := m.Current().Sessions[0]
+	if first.PrivacyPendingUntil == nil {
+		t.Fatal("missing bounded grace")
+	}
+	m.poll(context.Background())
+	second := m.Current().Sessions[0]
+	if second.PrivacyPendingUntil == nil || !second.PrivacyPendingUntil.Equal(*first.PrivacyPendingUntil) {
+		t.Fatal("repeat poll reset the grace period")
+	}
+	m.tick(first.PrivacyPendingUntil.Add(-time.Millisecond))
+	if m.Current().Privacy["room"] {
+		t.Fatal("pipe alerted during startup grace")
+	}
+	m.tick(first.PrivacyPendingUntil.Add(time.Millisecond))
+	if !m.Current().Privacy["room"] {
+		t.Fatal("unconfirmed pipe did not alert after grace expired")
+	}
+}
+
+func TestFFmpegPipeGraceDoesNotDelayOtherViewers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"room":{"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"},{"id":2,"format_name":"rtsp","protocol":"rtsp+tcp","remote_addr":"192.0.2.40:1234","user_agent":"viewer"}]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.poll(context.Background())
+	m.tick(time.Now())
+	if !m.Current().Privacy["room"] {
+		t.Fatal("a pending FFmpeg pipe delayed an independent viewer")
+	}
+}
+
+func TestPendingPipeSurvivesPollingInterruptions(t *testing.T) {
+	var outage atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if outage.Load() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, `{"room":{"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL, StreamCameras: map[string][]string{"room": {"physical"}}}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m.poll(ctx)
+	first := m.Current().Sessions[0]
+	deadline := *first.PrivacyPendingUntil
+	for range 3 {
+		outage.Store(true)
+		m.poll(ctx)
+		outage.Store(false)
+		m.poll(ctx)
+		current := m.Current()
+		if len(current.Sessions) != 1 || current.Sessions[0].PrivacyPendingUntil == nil || !current.Sessions[0].PrivacyPendingUntil.Equal(deadline) {
+			t.Fatalf("outage reset the pending deadline: %#v", current.Sessions)
+		}
+	}
+	m.tick(deadline.Add(time.Millisecond))
+	if !m.Current().Privacy["physical"] {
+		t.Fatal("unconfirmed pipe did not alert after interruptions")
+	}
+	events, err := s.RecentStreams(ctx, 10, "room")
+	if err != nil || len(events) != 4 {
+		t.Fatalf("outage intervals=%#v err=%v", events, err)
+	}
+	for _, event := range events[1:] {
+		if event.EndedAt == nil {
+			t.Fatalf("pre-outage interval not closed: %#v", event)
+		}
+	}
+}
+
+func TestPendingPipeMissingAfterOutageStillAlerts(t *testing.T) {
+	var state atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch state.Load() {
+		case 0:
+			_, _ = io.WriteString(w, `{"room":{"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+		case 1:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			_, _ = io.WriteString(w, `{"room":{"consumers":[]}}`)
+		}
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m.poll(ctx)
+	m.tick(time.Now())
+	state.Store(1)
+	m.poll(ctx)
+	state.Store(2)
+	m.poll(ctx)
+	m.tick(time.Now())
+	if !m.Current().Privacy["room"] {
+		t.Fatal("unresolved pipe vanished across an outage without alerting")
+	}
+}
+
+func TestPendingPipeConfirmedAcrossOutageDoesNotLeaveUnknownHistory(t *testing.T) {
+	var state atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch state.Load() {
+		case 0:
+			_, _ = io.WriteString(w, `{"room":{"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+		case 1:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			_, _ = io.WriteString(w, `{"room":{"producers":[{"id":2,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}],"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+		}
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m.poll(ctx)
+	state.Store(1)
+	m.poll(ctx)
+	state.Store(0)
+	m.poll(ctx)
+	state.Store(1)
+	m.poll(ctx)
+	state.Store(2)
+	m.poll(ctx)
+	m.tick(time.Now())
+	if m.Current().Privacy["room"] {
+		t.Fatal("confirmed pipe generated an alert")
+	}
+	events, err := s.RecentStreams(ctx, 10, "room")
+	if err != nil || len(events) != 3 {
+		t.Fatalf("history=%#v err=%v", events, err)
+	}
+	for _, event := range events {
+		if !event.Suppressed || event.Actor != "go2rtc FFmpeg" {
+			t.Fatalf("false unknown history remains: %#v", events)
+		}
+	}
+	if events[0].EndedAt != nil || events[1].EndedAt == nil || events[2].EndedAt == nil {
+		t.Fatalf("outage intervals were merged: %#v", events)
+	}
+}
+
+func TestShortLivedUnconfirmedPipeAlertsMappedCamera(t *testing.T) {
+	var present atomic.Bool
+	present.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if present.Load() {
+			_, _ = io.WriteString(w, `{"room_sub":{"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room_sub#audio=opus"}]}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"room_sub":{"consumers":[]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL, PrivacyClearDelay: config.Duration(time.Second), StreamCameras: map[string][]string{"room_sub": {"room"}}}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m.poll(ctx)
+	m.tick(time.Now())
+	if m.Current().Privacy["room"] {
+		t.Fatal("pipe alerted before verification finished")
+	}
+	present.Store(false)
+	m.poll(ctx)
+	m.poll(ctx)
+	now := time.Now()
+	m.tick(now)
+	if !m.Current().Privacy["room"] {
+		t.Fatal("short-lived unconfirmed pipe never alerted")
+	}
+	m.tick(now.Add(time.Second))
+	m.tick(now.Add(3 * time.Second))
+	if m.Current().Privacy["room"] {
+		t.Fatal("short-session alert did not clear")
+	}
+	events, err := s.RecentStreams(ctx, 10, "room_sub")
+	if err != nil || len(events) != 1 || events[0].Suppressed || events[0].EndedAt == nil {
+		t.Fatalf("unconfirmed history=%#v err=%v", events, err)
+	}
+}
+
+func TestPendingPipeConfirmedBeforeDeadlineUpdatesHistory(t *testing.T) {
+	var producer atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if producer.Load() {
+			_, _ = io.WriteString(w, `{"room":{"producers":[{"id":2,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}],"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"room":{"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m.poll(ctx)
+	first := m.Current().Sessions[0]
+	producer.Store(true)
+	m.poll(ctx)
+	m.tick(time.Now())
+	current := m.Current()
+	if len(current.Sessions) != 1 || current.Sessions[0].EventID != first.EventID || !current.Sessions[0].Suppressed || current.Privacy["room"] {
+		t.Fatalf("confirmed session=%#v", current)
+	}
+	events, err := s.RecentStreams(ctx, 10, "room")
+	if err != nil || len(events) != 1 || !events[0].Suppressed || events[0].Actor != "go2rtc FFmpeg" || events[0].EndedAt != nil {
+		t.Fatalf("confirmed history=%#v err=%v", events, err)
+	}
+}
+
+func TestPendingPipeConfirmedAfterDeadlineStillAlerts(t *testing.T) {
+	var producer atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if producer.Load() {
+			_, _ = io.WriteString(w, `{"room":{"producers":[{"id":2,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}],"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"room":{"consumers":[{"id":1,"format_name":"nut","protocol":"pipe","source":"ffmpeg:room#audio=opus"}]}}`)
+	}))
+	defer server.Close()
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	m.poll(ctx)
+	deadline := time.Now().Add(-time.Second)
+	m.sessions["room/1"].PrivacyPendingUntil = &deadline
+	producer.Store(true)
+	m.poll(ctx)
+	m.tick(time.Now())
+	if !m.Current().Privacy["room"] {
+		t.Fatal("late confirmation erased an expired unconfirmed observation")
+	}
+	events, err := s.RecentStreams(ctx, 10, "room")
+	if err != nil || len(events) != 2 || !events[0].Suppressed || events[1].Suppressed {
+		t.Fatalf("late confirmation history=%#v err=%v", events, err)
+	}
+}
+
+func TestGraphRefreshClearsStaleStateAndRecovers(t *testing.T) {
+	var invalid atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if invalid.Load() {
+			_, _ = io.WriteString(w, "digraph {\nnew_unsupported_attribute=secret;\n}")
+		} else {
+			_, _ = io.WriteString(w, "digraph {\n1 [group=consumer, label=\"mse/fmp4\", title=\"source=secret\"];\n}")
+		}
+	}))
+	defer server.Close()
+	m, err := New(config.Config{Go2RTCURL: server.URL}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.refreshDOT(context.Background())
+	if current := m.Current(); !current.GraphAvailable || current.SanitizedGraph == "" {
+		t.Fatalf("valid graph unavailable: %#v", current)
+	}
+	invalid.Store(true)
+	m.refreshDOT(context.Background())
+	if current := m.Current(); current.GraphAvailable || current.SanitizedGraph != "" {
+		t.Fatalf("invalid graph left stale data: %#v", current)
+	}
+	invalid.Store(false)
+	m.refreshDOT(context.Background())
+	if current := m.Current(); !current.GraphAvailable || current.SanitizedGraph == "" {
+		t.Fatalf("graph did not recover: %#v", current)
+	}
+}
+
+func TestMappedPrivacyAggregatesStreamsAndBirdseye(t *testing.T) {
+	now := time.Now()
+	m := &Manager{
+		cfg: config.Config{PrivacyClearDelay: config.Duration(time.Second), StreamCameras: map[string][]string{
+			"front_sub": {"front"}, "shared": {"front", "driveway"}, "front": {"other"},
+		}},
+		sessions: map[string]*model.ActiveSession{"front_sub/1": {Camera: "front_sub"}, "shared/2": {Camera: "shared"}},
+		privacy:  map[string]bool{}, zeroSince: map[string]time.Time{},
+		birdseyeControlConns: map[uint64]birdseyeControl{},
+	}
+	m.tick(now)
+	if !m.Current().Privacy["front"] || !m.Current().Privacy["driveway"] || m.Current().Privacy["other"] {
+		t.Fatalf("mapping was not aggregated exactly once: %v", m.Current().Privacy)
+	}
+	delete(m.sessions, "front_sub/1")
+	m.tick(now.Add(2 * time.Second))
+	if !m.Current().Privacy["front"] {
+		t.Fatal("shared stream did not keep front active")
+	}
+	delete(m.sessions, "shared/2")
+	m.tick(now.Add(3 * time.Second))
+	m.tick(now.Add(5 * time.Second))
+	if m.Current().Privacy["front"] || m.Current().Privacy["driveway"] {
+		t.Fatal("mapped state did not clear")
+	}
+	id := m.BirdseyeControlOpened()
+	m.UpdateBirdseyeLayout(id, []string{"front"})
+	m.sessions["birdseye/9"] = &model.ActiveSession{Camera: "birdseye"}
+	m.tick(now.Add(6 * time.Second))
+	if !m.Current().Privacy["front"] || m.Current().Privacy["other"] {
+		t.Fatalf("birdseye camera was remapped: %v", m.Current().Privacy)
+	}
+}
+
+func TestMappedPrivacyDistinguishesFrigateCameraAndStreamRoutes(t *testing.T) {
+	s, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cfg := config.Config{SnapshotLease: config.Duration(time.Minute), StreamCameras: map[string][]string{
+		"front_sub": {"front"}, "front": {"other"},
+	}}
+	m, err := New(cfg, s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	m.StartHTTP(context.Background(), "snapshot_live", "front", "", "alice", "person", "exact", "http", "", "", now)
+	id := m.StartHTTP(context.Background(), "jsmpeg", "front", "", "alice", "person", "exact", "ws", "", "", now)
+	m.tick(now)
+	if !m.Current().Privacy["front"] || m.Current().Privacy["other"] {
+		t.Fatalf("physical camera endpoints incorrectly remapped: %v", m.Current().Privacy)
+	}
+	m.EndHTTP(context.Background(), id, now)
+	id = m.StartHTTP(context.Background(), "mse", "front", "", "alice", "person", "exact", "ws", "", "", now)
+	m.tick(now)
+	if !m.Current().Privacy["front"] || !m.Current().Privacy["other"] {
+		t.Fatalf("stream and physical camera endpoints were not both tracked: %v", m.Current().Privacy)
+	}
+	m.EndHTTP(context.Background(), id, now)
 }
 
 func TestPollClassifiesPipeAndPreservesUnknownViewerPrivacy(t *testing.T) {
@@ -251,8 +803,8 @@ func TestPollClassifiesPipeAndPreservesUnknownViewerPrivacy(t *testing.T) {
 	ctx := context.Background()
 	m.poll(ctx)
 	m.tick(time.Now())
-	if !m.Current().Privacy["downstairs"] {
-		t.Fatal("unmatched pipe must remain an unsuppressed viewer")
+	if m.Current().Privacy["downstairs"] || !m.Current().Privacy["fridge"] {
+		t.Fatal("plausible FFmpeg startup should have bounded grace; unrelated pipe should alert immediately")
 	}
 	hasProducer.Store(true)
 	m.poll(ctx)
@@ -272,12 +824,12 @@ func TestPollClassifiesPipeAndPreservesUnknownViewerPrivacy(t *testing.T) {
 	}
 	hasProducer.Store(false)
 	m.poll(ctx)
-	m.tick(time.Now().Add(3 * time.Second))
+	m.tick(time.Now().Add(ffmpegPipeGrace + time.Second))
 	if !m.Current().Privacy["downstairs"] {
 		t.Fatal("pipe must become unsuppressed when its matching producer disappears")
 	}
 	events, err := s.RecentStreams(ctx, 10, "downstairs")
-	if err != nil || len(events) != 3 {
+	if err != nil || len(events) != 2 {
 		t.Fatalf("classification transitions were not retained in history: %#v, %v", events, err)
 	}
 }

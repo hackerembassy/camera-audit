@@ -16,6 +16,8 @@ func TestSanitizedDOTRemovesConnectionTitles(t *testing.T) {
 1 -> 2 [label="123 B"];
 2 [group=node, label="h264", title="codec_name=h264\nwidth=1920"];
 3 [group=consumer, label="", title="source=ffmpeg:camera#password=empty-format-secret"];
+4 [group=consumer, label="mse/fmp4", title="url=rtsp://user:secret@camera/live"];
+5 [group=producer, label="webrtc/creality", title="source=secret"];
 }`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(graph)) }))
 	defer server.Close()
@@ -28,7 +30,7 @@ func TestSanitizedDOTRemovesConnectionTitles(t *testing.T) {
 			t.Fatalf("sanitized graph retained %q: %s", secret, got)
 		}
 	}
-	for _, expected := range []string{`1 [group=producer, label="rtsp"]`, `"192.0.2.1" -> 1`, `2 [group=node, label="h264"]`} {
+	for _, expected := range []string{`1 [group=producer, label="rtsp"]`, `"192.0.2.1" -> 1`, `2 [group=node, label="h264"]`, `4 [group=consumer, label="mse/fmp4"]`, `5 [group=producer, label="webrtc/creality"]`} {
 		if !strings.Contains(got, expected) {
 			t.Fatalf("sanitized graph lost topology %q: %s", expected, got)
 		}

@@ -59,15 +59,21 @@ func (c *Client) Streams(ctx context.Context) (map[string]model.Stream, error) {
 // arguments and arbitrary credentials. Only copy the known graph structure;
 // never attempt to guess which pieces of a source URL are secrets.
 var (
-	dotNode      = regexp.MustCompile(`^([0-9]+) \[group=(producer|consumer|node), label=("(?:\\.|[^"\\])*"), title=("(?:\\.|[^"\\])*")\];$`)
-	dotHost      = regexp.MustCompile(`^("(?:\\.|[^"\\])*") \[group=host\];$`)
-	dotEdge      = regexp.MustCompile(`^([0-9]+|"(?:\\.|[^"\\])*") -> ([0-9]+|"(?:\\.|[^"\\])*") \[label=("(?:\\.|[^"\\])*")\];$`)
-	dotSafeLabel = regexp.MustCompile(`^[a-zA-Z0-9_.:+% -]*$`)
+	dotNode        = regexp.MustCompile(`^([0-9]+) \[group=(producer|consumer|node), label=("(?:\\.|[^"\\])*"), title=("(?:\\.|[^"\\])*")\];$`)
+	dotHost        = regexp.MustCompile(`^("(?:\\.|[^"\\])*") \[group=host\];$`)
+	dotEdge        = regexp.MustCompile(`^([0-9]+|"(?:\\.|[^"\\])*") -> ([0-9]+|"(?:\\.|[^"\\])*") \[label=("(?:\\.|[^"\\])*")\];$`)
+	dotSafeLabel   = regexp.MustCompile(`^[a-zA-Z0-9_.:+% -]*$`)
+	dotFormatLabel = regexp.MustCompile(`^[a-zA-Z0-9_.+-]*(?:/[a-zA-Z0-9_.+-]+)*$`)
 )
 
 func safeDOTLabel(raw string) bool {
 	s, err := strconv.Unquote(raw)
 	return err == nil && dotSafeLabel.MatchString(s)
+}
+
+func safeDOTFormat(raw string) bool {
+	s, err := strconv.Unquote(raw)
+	return err == nil && dotFormatLabel.MatchString(s)
 }
 
 func sanitizeDOT(dot string) (string, error) {
@@ -85,7 +91,7 @@ func sanitizeDOT(dot string) (string, error) {
 		if line == "" {
 			continue
 		}
-		if match := dotNode.FindStringSubmatch(line); match != nil && safeDOTLabel(match[3]) {
+		if match := dotNode.FindStringSubmatch(line); match != nil && safeDOTFormat(match[3]) {
 			fmt.Fprintf(&out, "%s [group=%s, label=%s];\n", match[1], match[2], match[3])
 		} else if match := dotHost.FindStringSubmatch(line); match != nil && safeDOTLabel(match[1]) {
 			out.WriteString(line + "\n")
